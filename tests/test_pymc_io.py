@@ -1,10 +1,13 @@
 import numpy as np
 import pytest
 import pymc as pm
+from scipy.optimize import minimize
+from scipy.special import gammaln
 
 from kulprit.projection.pymc_io import (
     add_switches,
-    compile_mllk,
+    BatchedObjective,
+    BatchedMarginalObjective,
     compile_marginal_mllk,
     turn_off_terms,
     get_model_information,
@@ -13,15 +16,12 @@ from kulprit.projection.pymc_io import (
     ProbedMarginalObjective,
     _blocks_to_dense,
 )
+from kulprit.projection.solver import solve
 from tests import KulpritTest
 
 
 class TestProjector(KulpritTest):
     """Test projection methods."""
-
-    def test_compile_mllk(self, pymc_model):
-        neg_log_likelihood = compile_mllk(pymc_model, pymc_model.initial_point())
-        assert callable(neg_log_likelihood)
 
     def test_compute_new_model(self, pymc_model):
         ref_terms = [fvar.name for fvar in pymc_model.free_RVs]
@@ -49,6 +49,72 @@ class TestProjector(KulpritTest):
     def test_get_term_variables_missing_term(self, pymc_model):
         with pytest.raises(KeyError):
             get_term_variables(pymc_model, ["term_that_does_not_exist"])
+
+
+def _poisson_model():
+    """Small Poisson regression with a single predictor; also returns the predictor."""
+    rng = np.random.default_rng(0)
+    x_data = rng.normal(size=30)
+    with pm.Model() as model:
+        intercept = pm.Normal("Intercept", mu=0, sigma=1)
+        slope = pm.Normal("x", mu=0, sigma=1)
+        pm.Poisson("obs", mu=pm.math.exp(intercept + slope * x_data), observed=rng.poisson(2, 30))
+    return model, x_data
+
+
+def _poisson_nll(params, rows, x_data):
+    """Reference negative log-likelihood and gradient of ``_poisson_model`` for one draw.
+
+    ``params`` is ``(Intercept, x)``; the log-likelihoods of the ``rows`` are summed.
+    """
+    eta = params[0] + params[1] * x_data
+    rate = np.exp(eta)
+    value, grad = 0.0, np.zeros(2)
+    for y in rows:
+        value += np.sum(rate - y * eta + gammaln(y + 1))
+        grad += [np.sum(rate - y), np.sum((rate - y) * x_data)]
+    return value, grad
+
+
+def test_batched_objective_matches_reference():
+    """Batched values and gradients match an explicit likelihood, draw by draw."""
+    model, x_data = _poisson_model()
+    initial_point = model.initial_point()
+    assert list(initial_point) == ["Intercept", "x"]
+    batched = BatchedObjective(model, initial_point)
+
+    rng = np.random.default_rng(1)
+    params = rng.normal(scale=0.3, size=(5, 2))
+    rows = (rng.poisson(2, size=(5, 30)), rng.poisson(2, size=(5, 30)))
+    values, grads = batched.value_grad(params, rows)
+    for s in range(5):
+        value, grad = _poisson_nll(params[s], (rows[0][s], rows[1][s]), x_data)
+        assert values[s] == pytest.approx(value, rel=1e-10)
+        np.testing.assert_allclose(grads[s], grad, rtol=1e-10)
+
+
+def test_batched_solve_reaches_reference_optimum():
+    """The batched BFGS projection matches a per-draw BFGS solve of the reference."""
+    model, x_data = _poisson_model()
+    initial_point = model.initial_point()
+    var_info = get_model_information(model, initial_point)
+    guess = np.concatenate([np.ravel(value) for value in initial_point.values()])
+    rng = np.random.default_rng(2)
+    preds = [(rng.poisson(2, 30), rng.poisson(2, 30)) for _ in range(8)]
+    # a tight tolerance: the default stops at an objective gap of about 1e-4 per draw
+    idata, loss = solve(BatchedObjective(model, initial_point), preds, guess, var_info, None, 1e-4)
+
+    reference = [
+        minimize(_poisson_nll, guess, args=(pred, x_data), jac=True, method="BFGS", tol=1e-10)
+        for pred in preds
+    ]
+    np.testing.assert_allclose(
+        idata.posterior["x"].values[0], [opt.x[1] for opt in reference], atol=1e-4
+    )
+    np.testing.assert_allclose(
+        idata.posterior["Intercept"].values[0], [opt.x[0] for opt in reference], atol=1e-4
+    )
+    assert loss == pytest.approx(0.5 * np.mean([opt.fun for opt in reference]), abs=1e-6)
 
 
 def _hierarchical_model():
@@ -226,3 +292,94 @@ def test_get_term_variables_excludes_nested_sigma_hyperprior():
     assert f"{term_name}_offset" in active_vars
     assert f"{term_name}_sigma" not in active_vars
     assert f"{term_name}_sigma_tau" not in active_vars
+
+
+def _batched_laplace_setup(probe_blocks):
+    from kulprit.projection.solver import BatchedLaplace  # pylint: disable=import-outside-toplevel
+
+    model = _hierarchical_model()
+    term_name = "1|Group"
+    switched, switches = add_switches(model, [term_name])
+    initial_point = switched.initial_point()
+    partition = get_term_partition(switched, [term_name])
+    dense = compile_marginal_mllk(switched, initial_point, partition, switches)
+    batched = BatchedMarginalObjective(switched, initial_point, partition, switches)
+    params, inner_idx = _inner_offset_indices(switched)
+    if probe_blocks:
+        # each offset is its own block: one probe direction for all of them
+        directions = np.zeros((1, params.size))
+        directions[0, inner_idx] = 1.0
+        groups = [np.arange(inner_idx.size)[:, None]]
+    else:
+        directions = np.zeros((inner_idx.size, params.size))
+        directions[np.arange(inner_idx.size), inner_idx] = 1.0
+        groups = [np.arange(inner_idx.size)[None]]
+    laplace = BatchedLaplace(batched, inner_idx, groups, directions)
+    return dense, laplace, params, inner_idx
+
+
+@pytest.mark.parametrize("probe_blocks", [True, False])
+def test_batched_laplace_matches_per_draw_profile(probe_blocks):
+    """Batched Laplace values match the per-draw Newton profile; gradients match FD."""
+    # pylint: disable=import-outside-toplevel
+    from kulprit.projection.solver import _laplace_value, _newton_inner
+
+    dense, laplace, params, inner_idx = _batched_laplace_setup(probe_blocks)
+    rng = np.random.default_rng(3)
+    num_draws = 3
+    starts = np.tile(params, (num_draws, 1))
+    outer_idx = np.setdiff1d(np.arange(params.size), inner_idx)
+    starts[:, outer_idx] += rng.normal(scale=0.3, size=(num_draws, outer_idx.size))
+    rows = (rng.normal(size=(num_draws, 6)), rng.normal(size=(num_draws, 6)))
+    values, grads, updated = laplace.value_grad(starts, rows)
+
+    probe = ProbedMarginalObjective(dense, inner_idx, params, (rows[0][0], rows[1][0]))
+    for s in range(num_draws):
+        pred = (rows[0][s], rows[1][s])
+        b_hat, value, logdet = _newton_inner(probe, starts[s], inner_idx, pred)
+        assert values[s] == pytest.approx(_laplace_value(value, logdet, inner_idx.size), rel=1e-6)
+        np.testing.assert_allclose(updated[s, inner_idx], b_hat, atol=1e-5)
+
+        def laplace_at(x, s=s):
+            return laplace.value_grad(x[None], (rows[0][s : s + 1], rows[1][s : s + 1]))[0][0]
+
+        eps = 1e-5
+        for j in outer_idx:
+            step = np.zeros(params.size)
+            step[j] = eps
+            numeric = (laplace_at(starts[s] + step) - laplace_at(starts[s] - step)) / (2 * eps)
+            assert grads[s, j] == pytest.approx(numeric, rel=1e-4, abs=1e-6)
+
+
+class _QuadraticWithHoles:
+    """Per-draw quadratic objective, not finite in some regions (for restart tests).
+
+    Draws with a target below 1 are not finite where the parameter exceeds 5, and a
+    draw with a NaN target is never finite.
+    """
+
+    obs_dtype = "float64"
+
+    def value_grad(self, params, rows):
+        target = rows[0][:, :1]
+        value = ((params - target) ** 2).sum(axis=1)
+        grad = 2.0 * (params - target)
+        bad = np.isnan(target[:, 0]) | ((target[:, 0] < 1) & (params[:, 0] > 5))
+        return np.where(bad, np.inf, value), np.where(bad[:, None], 0.0, grad)
+
+
+def test_batched_solve_restarts_and_drops_failed_draws():
+    """Draws not finite at the shared start are restarted; hopeless ones are dropped."""
+    # draw 0 (target 10) seeds the shared start at 10, where draws 1 and 2 are not finite
+    preds = [np.array([10.0]), np.array([0.0]), np.array([0.5]), np.array([np.nan])]
+    with pytest.warns(UserWarning, match="failed for 1 of 4 draws"):
+        idata, loss = solve(
+            _QuadraticWithHoles(),
+            preds,
+            np.array([0.0]),
+            {"x": ((1,), 1, None, None)},
+            None,
+            1,
+        )
+    np.testing.assert_allclose(np.ravel(idata.posterior["x"].values), [10.0, 0.0, 0.5], atol=1e-4)
+    assert np.isfinite(loss)
