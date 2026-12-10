@@ -23,22 +23,9 @@ from pytensor.graph.replace import vectorize_graph
 class BatchedObjective:
     """Negative log-likelihood of pseudo-observations, vectorized over them.
 
-    Here a "draw" is one posterior predictive draw used as pseudo-observation (or one
-    cluster representative during search), together with its own parameter vector:
-    the projection of that draw, i.e. one draw of the projected posterior.
-
-    The model log-likelihood graph is given a leading draw dimension with
-    ``vectorize_graph``, so a single compiled call returns the value and gradient for
-    every draw. Draws do not share parameters, so the gradient of the summed objective
-    is exactly the per-draw gradient. A pseudo-observation is one array or a tuple of
-    arrays whose log-likelihoods are summed; the arrays are evaluated as extra draws
-    sharing the same parameters, so one compiled function serves every arity.
-
-    Parameters are optimized on the unconstrained scale, so they are always valid in
-    exact arithmetic; but a trial point can under- or overflow when transformed back
-    (e.g. ``exp(log_sigma) == 0``), which fails PyMC's parameter checks. Such a point
-    gets an infinite value for that draw only, instead of raising for the whole batch,
-    so the line search backtracks for that draw alone.
+    Each draw has its own parameter vector. The arrays of a tuple of pseudo-observations
+    share the parameters of their draw and their log-likelihoods are summed. A draw whose
+    parameters under- or overflow gets an infinite value instead of failing the batch.
 
     Parameters
     ----------
@@ -77,7 +64,6 @@ class BatchedObjective:
         except ParameterValueError:
             if len(params) == 1:
                 return np.array([np.inf]), np.zeros_like(params)
-            # isolate the offending draws
             outs = [self._evaluate(params[s : s + 1], rows[s : s + 1]) for s in range(len(params))]
             value = np.concatenate([out[0] for out in outs])
             grad = np.concatenate([out[1] for out in outs])
@@ -111,8 +97,8 @@ class BatchedObjective:
         return value, grad
 
 
+# batched calls are split over draws so that no input array exceeds this many entries
 MAX_ELEMENTS = 2**22
-"""Upper bound on the entries of any array evaluated in one batched call."""
 
 
 def _compile(inputs, outputs):
@@ -133,10 +119,8 @@ def _blocks_from_support(mat, rel_eps=1e-10):
 def _marginal_cost_graph(model, initial_point, term_partition, switches):
     """Symbolic projection cost for a model with group-specific terms.
 
-    The cost is the negative of ``log p(pseudo | theta) + w * sum_g log p(coef_g |
-    sigma_g)``. Group-effect priors are gated by the term switches, so switched-off
-    terms contribute nothing; ``w`` (the prior weight) lets several pseudo-observation
-    rows count the prior once.
+    ``-(log p(y | theta) + w * sum_g log p(coef_g | sigma_g))``, with each group prior
+    gated by its term switch; ``w`` lets the rows of a draw count the prior once.
 
     Parameters
     ----------
@@ -205,18 +189,9 @@ def _marginal_cost_graph(model, initial_point, term_partition, switches):
 class BatchedMarginalObjective:
     """Marginal projection cost and its derivatives, vectorized over draws.
 
-    As in ``BatchedObjective``, a "draw" is one posterior predictive draw (or cluster
-    representative) used as pseudo-observation, with its own parameter vector. The cost
-    of a draw is the negative log-likelihood of its pseudo-observations plus the
-    negative log-prior of the group-effect coefficients of the active terms (see
-    ``_marginal_cost_graph``): the rows of a draw share its parameters and their
-    contributions are summed, with the group-effect prior counted once.
-
-    Only the cost is vectorized; the derivatives are taken on the batched graph, which is
-    exact because draws share no parameters, and much cheaper to build than vectorizing
-    the derivative graphs. Every (direction, row, draw) combination is one row of a
-    batched call, and draws are processed in chunks so that no batched array exceeds
-    ``MAX_ELEMENTS`` entries.
+    The cost of a draw is the negative log-likelihood of its pseudo-observations plus the
+    group-effect prior of the active terms, counted once per draw. Derivatives are taken on
+    the vectorized cost; vectorizing the derivative graphs is much slower to build.
 
     Parameters
     ----------
@@ -316,8 +291,7 @@ class BatchedMarginalObjective:
         rows : tuple of array_like
             Pseudo-observations, each with a leading draw dimension of size ``S``.
         *per_draw : array_like
-            Further arrays with a leading draw dimension; the first one sets the number of
-            directions per draw when it is three-dimensional.
+            Further arrays with a leading draw dimension.
 
         Returns
         -------
@@ -380,10 +354,7 @@ class BatchedMarginalObjective:
         return np.where(np.isnan(value), np.inf, value), grad, columns
 
     def trace_grad(self, params, rows, directions, weights):
-        """Third-derivative contraction of the Hessian-direction products.
-
-        Computes, by reverse-over-forward differentiation, the gradient with respect to the
-        parameters of ``sum(weights * H(x) @ directions.T)``, with ``weights`` held fixed.
+        """Gradient of ``sum(weights * H(x) @ directions.T)``, with ``weights`` held fixed.
 
         Parameters
         ----------
@@ -435,29 +406,14 @@ class BatchedMarginalObjective:
 
 
 class BatchedLaplace:
-    """Laplace-profiled projection objective for every draw at once.
+    """Laplace-profiled projection objective, vectorized over draws.
 
-    For the outer parameters ``theta`` (the active ones) the objective is
-
-        L(theta) = F(theta, b_hat) + T(theta, b_hat),   T = 0.5 * logdet H_bb - n/2 log(2 pi)
-
-    where ``F`` is the marginal cost of ``BatchedMarginalObjective``, ``b`` the inner
-    group-effect parameters, ``b_hat(theta)`` their conditional optimum and ``H_bb``
-    its Hessian. For nested group-specific terms ``H_bb`` is block-diagonal (one block per
-    group level) and is recovered from as many Hessian-vector products as the largest
-    block; otherwise (e.g. crossed effects) it is one dense block, probed along every
-    inner coordinate, which costs more per evaluation. ``b_hat`` is found with a damped
-    Newton iteration run for all draws at once, warm started from the inner values of
-    the given parameters.
-
-    The gradient is exact, by automatic differentiation:
-
+        L(theta) = F(theta, b_hat) + 0.5 * logdet H_bb - n_b/2 log(2 pi)
         dL/dtheta = g_theta + t_theta - H_theta_b u,   u = H_bb^-1 (g_b + t_b)
 
-    with ``t = 0.5 * d/dx tr(H_bb^-1 H_bb(x))`` (``H_bb^-1`` held fixed), a
-    third-derivative contraction of the probed Hessian columns, and ``H_theta_b u`` a
-    Hessian-vector product. The ``g_b`` term accounts for an inner optimum that is not
-    fully converged.
+    ``F`` is the cost of ``BatchedMarginalObjective``, ``b_hat`` the inner optimum and
+    ``t = 0.5 * d/dx tr(H_bb^-1 H_bb(x))`` with ``H_bb^-1`` held fixed. ``H_bb`` is built
+    from Hessian-vector products along ``directions``.
 
     Parameters
     ----------
@@ -484,13 +440,10 @@ class BatchedLaplace:
 
     @classmethod
     def from_structure(cls, objective, inner_idx, start, rows, seed=1234):
-        """Detect the block structure of the inner Hessian and build the objective.
+        """Build the objective from the block structure of the inner Hessian.
 
-        The dense inner Hessian of the first draw at ``start`` is computed from probes along
-        every inner coordinate; its connected components are the blocks (one per group
-        level). The ``r``-th parameter of every block is probed by direction ``r``, so the
-        whole Hessian needs as many probes as the largest block. The recovery is validated
-        against the dense Hessian at a perturbed point.
+        Blocks are the connected components of the dense inner Hessian of the first draw;
+        the ``r``-th parameter of every block shares probe direction ``r``.
 
         Parameters
         ----------
@@ -508,9 +461,8 @@ class BatchedLaplace:
         Returns
         -------
         BatchedLaplace
-            The objective, probing the blocks when the structure is recovered. Blocks larger
-            than ``MAX_BLOCK_SIZE`` (e.g. crossed effects) or a failed validation fall back to
-            one dense block, probed along every inner coordinate.
+            The objective. Blocks larger than ``MAX_BLOCK_SIZE`` (e.g. crossed effects) or
+            a failed check at a perturbed point give one dense block.
         """
         inner_idx = np.asarray(inner_idx, dtype=int)
         start = np.asarray(start, dtype=float)
@@ -604,11 +556,7 @@ class BatchedLaplace:
         return self._objective.system(params, rows, self._directions)
 
     def _solve_inner(self, params, rows):
-        """Damped Newton minimization over the inner parameters of every draw.
-
-        Each draw uses its own Newton steps (shifted where the inner Hessian is not positive
-        definite) and Armijo line search, and stops when its Newton decrement falls below
-        ``decrement_tol``.
+        """Damped Newton minimization over the inner parameters, per draw.
 
         Parameters
         ----------

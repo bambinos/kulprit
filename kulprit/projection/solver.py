@@ -10,11 +10,7 @@ from kulprit.projection.pymc_io import MAX_ELEMENTS
 
 
 def _evaluate(objective, params, rows):
-    """Values, gradients and (possibly updated) parameters for a batch of draws.
-
-    Objectives that profile out inner parameters (``BatchedLaplace``) also return the
-    parameters with the inner block at its conditional optimum; they serve as the warm
-    start of the next evaluation and as the projected inner draws.
+    """Values, gradients and parameters; ``BatchedLaplace`` updates the inner block.
 
     Parameters
     ----------
@@ -41,11 +37,7 @@ def _evaluate(objective, params, rows):
 
 
 def _seed_draw(objective, start, rows, active_idx, gtol):
-    """Solve a single draw with BFGS; its optimum and curvature seed all other draws.
-
-    Every other draw starts from this optimum and this curvature estimate: the
-    pseudo-observations all come from the reference posterior predictive, so their
-    projections lie in a small region of parameter space.
+    """Solve one draw with BFGS; its optimum and curvature seed the other draws.
 
     Parameters
     ----------
@@ -91,12 +83,10 @@ def _seed_draw(objective, start, rows, active_idx, gtol):
 
 
 def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, max_iter=200):
-    """BFGS over the active parameters of every draw at once.
+    """Per-draw BFGS, vectorized over draws.
 
-    Each draw keeps its own inverse-Hessian approximation and step length; only the draws
-    that have not converged are evaluated again. A draw stops when its BFGS decrement
-    ``g' H g / 2`` (an estimate of the remaining objective gap) falls below
-    ``decrement_tol``, or when its line search stalls.
+    A draw stops when its decrement ``g' H g / 2`` falls below ``decrement_tol`` or its
+    line search stalls.
 
     Parameters
     ----------
@@ -151,8 +141,7 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
         if idx.size == 0:
             break
 
-        # backtracking line search, per draw; cap the first trial step length so a
-        # poor curvature estimate cannot throw a draw far outside the data's support
+        # backtracking line search; the first step is capped to keep draws near the data
         alpha = np.minimum(1.0, 2.0 / np.maximum(np.linalg.norm(step, axis=1), 1e-300))
         pending = np.ones(idx.size, dtype=bool)
         new_params = params[idx].copy()
@@ -201,11 +190,9 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
 
 
 def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
-    """Project every draw (or cluster) with batched BFGS.
+    """Project every draw with batched BFGS, seeded by draw 0.
 
-    Draw 0 is solved first and seeds the start and curvature of the others. Draws that
-    are not finite at that shared start are restarted, still batched, from the initial
-    guess; a warning reports those that still fail.
+    Draws not finite at the seed are restarted from ``initial_guess``.
 
     Parameters
     ----------
@@ -259,8 +246,7 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
             decrement_tol,
         )
 
-    # draws that could not be evaluated from the shared start are restarted, still
-    # batched, from the initial guess
+    # restart draws that are not finite at the seed
     failed = np.flatnonzero(~np.isfinite(values))
     for begin in range(0, failed.size, chunk):
         idx = failed[begin : begin + chunk]
@@ -285,8 +271,7 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
 def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_idx=None):
     """Project the reference posterior predictive draws onto a submodel.
 
-    Every draw (or cluster representative) is projected at once with batched BFGS; see
-    ``_solve_batched``. Draws whose projection fails are dropped, with a warning.
+    Draws whose projection fails are dropped, with a warning.
 
     Parameters
     ----------
