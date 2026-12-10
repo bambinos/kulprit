@@ -1,3 +1,4 @@
+# pylint: disable=protected-access
 import numpy as np
 import pytest
 import pymc as pm
@@ -6,15 +7,13 @@ from scipy.special import gammaln
 
 from kulprit.projection.pymc_io import (
     add_switches,
+    BatchedLaplace,
     BatchedObjective,
     BatchedMarginalObjective,
-    compile_marginal_mllk,
     turn_off_terms,
     get_model_information,
     get_term_partition,
     get_term_variables,
-    ProbedMarginalObjective,
-    _blocks_to_dense,
 )
 from kulprit.projection.solver import solve
 from tests import KulpritTest
@@ -136,40 +135,16 @@ def _hierarchical_model():
     return model
 
 
-def test_compile_marginal_mllk_without_group_terms(pymc_model):
-    """Without group terms the marginal objective reduces to the plain likelihood."""
-
-    term_names = [rv.name for rv in pymc_model.free_RVs]
-    partition = get_term_partition(pymc_model, term_names)
-    objective = compile_marginal_mllk(pymc_model, pymc_model.initial_point(), partition, {})
-
-    initial_point = pymc_model.initial_point()
-    params = np.concatenate([np.ravel(initial_point[key]) for key in initial_point])
-    observed = pymc_model.rvs_to_values[pymc_model.observed_RVs[0]]
-    y = np.zeros(np.asarray(observed.data).size)
-    value, grad, hess = objective.dense(params, (y,))
-    assert np.isfinite(value)
-    assert np.isfinite(grad).all()
-    assert np.isfinite(hess).all()
-    assert not objective.has_probe
-
-
-def test_marginal_objective_counts_the_prior_once_for_pairs_of_rows():
-    """A pair of pseudo-observation rows adds the observation terms but one prior."""
-
+def _hierarchical_setup():
+    """Switched ``_hierarchical_model`` with its batched marginal objective."""
     model = _hierarchical_model()
     term_name = "1|Group"
     switched, switches = add_switches(model, [term_name])
+    initial_point = switched.initial_point()
     partition = get_term_partition(switched, [term_name])
-    objective = compile_marginal_mllk(switched, switched.initial_point(), partition, switches)
-    params, _ = _inner_offset_indices(switched)
-    y0 = np.array([0.5, -0.2, 1.1, 0.3, -0.4, 0.9])
-    y1 = np.array([-0.1, 0.4, 0.2, -0.7, 0.8, 0.1])
-
-    pair_value = objective.dense(params, (y0, y1))[0]
-    obs_only_y1 = objective._dense(params, y1, np.array(0.0))[0]  # pylint: disable=W0212
-    assert pair_value == pytest.approx(objective.dense(params, (y0,))[0] + obs_only_y1)
-    assert objective.dense(params, ((y0, y1),))[0] == pytest.approx(pair_value)
+    batched = BatchedMarginalObjective(switched, initial_point, partition, switches)
+    params, inner_idx = _inner_offset_indices(switched)
+    return switched, batched, params, inner_idx
 
 
 def _inner_offset_indices(model):
@@ -180,72 +155,82 @@ def _inner_offset_indices(model):
     return params, inner_idx
 
 
-def _compiled_hierarchical_objective():
-    model = _hierarchical_model()
-    term_name = "1|Group"
-    switched, switches = add_switches(model, [term_name])
-    partition = get_term_partition(switched, [term_name])
-    objective = compile_marginal_mllk(switched, switched.initial_point(), partition, switches)
-    params, inner_idx = _inner_offset_indices(switched)
-    return objective, params, inner_idx
+def _dense_hessian(batched, params, rows):
+    """Full Hessian of the marginal cost of one draw, from probes along every coordinate."""
+    return batched.system(params[None], rows, np.eye(params.size))[2][0]
 
 
-def _assert_system_matches_dense(probed, objective, params, inner_idx, pred):
-    value, grad, blocks = probed.system(params, pred)
-    exact_value, exact_grad, exact_hess = objective.dense(params, pred)
-    assert value == pytest.approx(float(exact_value))
-    np.testing.assert_allclose(grad, exact_grad[inner_idx])
-    np.testing.assert_allclose(
-        _blocks_to_dense(blocks, inner_idx.size),
-        exact_hess[np.ix_(inner_idx, inner_idx)],
-        rtol=1e-8,
-        atol=1e-8,
+def test_batched_marginal_objective_without_group_terms(pymc_model):
+    """Without group terms the marginal cost is the plain negative log-likelihood."""
+    initial_point = pymc_model.initial_point()
+    term_names = [rv.name for rv in pymc_model.free_RVs]
+    partition = get_term_partition(pymc_model, term_names)
+    batched = BatchedMarginalObjective(pymc_model, initial_point, partition, {})
+    plain = BatchedObjective(pymc_model, initial_point)
+
+    rng = np.random.default_rng(0)
+    params = np.concatenate([np.ravel(initial_point[key]) for key in initial_point])
+    params = params + rng.normal(scale=0.1, size=(3, params.size))
+    size = np.asarray(pymc_model.rvs_to_values[pymc_model.observed_RVs[0]].data).size
+    rows = (rng.normal(size=(3, size)),)
+    value, grad, _ = batched.system(params, rows, np.eye(params.shape[1])[:1])
+    expected_value, expected_grad = plain.value_grad(params, rows)
+    np.testing.assert_allclose(value, expected_value, rtol=1e-10)
+    np.testing.assert_allclose(grad, expected_grad, rtol=1e-8, atol=1e-10)
+
+
+def test_batched_marginal_objective_counts_the_prior_once_for_pairs_of_rows():
+    """A pair of pseudo-observation rows adds the observation terms but one prior."""
+    switched, batched, params, _ = _hierarchical_setup()
+    likelihood = BatchedObjective(switched, switched.initial_point())
+    y0 = np.array([[0.5, -0.2, 1.1, 0.3, -0.4, 0.9]])
+    y1 = np.array([[-0.1, 0.4, 0.2, -0.7, 0.8, 0.1]])
+    directions = np.eye(params.size)[:1]
+
+    pair = batched.system(params[None], (y0, y1), directions)[0]
+    single = batched.system(params[None], (y0,), directions)[0]
+    assert pair[0] == pytest.approx(single[0] + likelihood.value_grad(params[None], (y1,))[0][0])
+
+
+def test_batched_marginal_objective_hessian_matches_finite_differences():
+    """Hessian-direction products match finite differences of the gradient."""
+    _, batched, params, _ = _hierarchical_setup()
+    rng = np.random.default_rng(4)
+    point = params + rng.normal(scale=0.3, size=params.size)
+    rows = (rng.normal(size=(1, 6)), rng.normal(size=(1, 6)))
+    hessian = _dense_hessian(batched, point, rows)
+    eps = 1e-6
+    for j in range(params.size):
+        step = np.zeros(params.size)
+        step[j] = eps
+        grad_plus = batched.system((point + step)[None], rows, np.eye(params.size)[:1])[1][0]
+        grad_minus = batched.system((point - step)[None], rows, np.eye(params.size)[:1])[1][0]
+        np.testing.assert_allclose(hessian[:, j], (grad_plus - grad_minus) / (2 * eps), atol=1e-5)
+
+
+def _assert_blocks_match_dense(laplace, batched, point, rows, inner_idx):
+    columns = batched.system(point[None], rows, laplace._directions)[2]
+    recovered = np.zeros((inner_idx.size, inner_idx.size))
+    for idx, mats in zip(laplace._groups, laplace._blocks(columns)):
+        recovered[idx[:, :, None], idx[:, None, :]] = mats[0]
+    exact = _dense_hessian(batched, point, rows)[np.ix_(inner_idx, inner_idx)]
+    np.testing.assert_allclose(recovered, exact, rtol=1e-8, atol=1e-8)
+
+
+def test_batched_laplace_detects_one_parameter_blocks():
+    """Independent group levels are blocks of size one, probed by a single direction."""
+    _, batched, params, inner_idx = _hierarchical_setup()
+    rng = np.random.default_rng(5)
+    rows = (rng.normal(size=(1, 6)), rng.normal(size=(1, 6)))
+    laplace = BatchedLaplace.from_structure(batched, inner_idx, params, rows)
+    assert laplace._directions.shape == (1, params.size)
+    _assert_blocks_match_dense(
+        laplace, batched, params + rng.normal(scale=0.3, size=params.size), rows, inner_idx
     )
 
 
-def test_probed_marginal_objective_matches_autodiff_hessian(monkeypatch):
-    """The Hessian-vector probe must reproduce the dense inner Hessian block."""
-
-    monkeypatch.setattr(ProbedMarginalObjective, "MIN_INNER_FOR_PROBE", 0)
-    objective, params, inner_idx = _compiled_hierarchical_objective()
-    y0 = np.array([0.5, -0.2, 1.1, 0.3, -0.4, 0.9])
-    y1 = np.array([-0.1, 0.4, 0.2, -0.7, 0.8, 0.1])
-
-    probed = ProbedMarginalObjective(objective, inner_idx, params, y0, y1)
-    assert probed.usable
-
-    for pred in [(y0,), (y1,), (y0, y1)]:
-        _assert_system_matches_dense(probed, objective, params, inner_idx, pred)
-
-
-def test_probed_marginal_objective_skips_probe_for_few_inner_parameters():
-    """Small inner sets use the dense autodiff Hessian and never compile the probe."""
-
-    objective, params, inner_idx = _compiled_hierarchical_objective()
-    y0 = np.array([0.5, -0.2, 1.1, 0.3, -0.4, 0.9])
-
-    probed = ProbedMarginalObjective(objective, inner_idx, params, y0)
-    assert not probed.usable
-    _assert_system_matches_dense(probed, objective, params, inner_idx, (y0,))
-
-
-def test_probed_marginal_objective_falls_back_without_probe(monkeypatch):
-    """Without a compiled probe the wrapper must use the dense Hessian."""
-
-    monkeypatch.setattr(ProbedMarginalObjective, "MIN_INNER_FOR_PROBE", 0)
-    objective, params, inner_idx = _compiled_hierarchical_objective()
-    objective._make_probe = None  # pylint: disable=protected-access
-    y0 = np.array([0.5, -0.2, 1.1, 0.3, -0.4, 0.9])
-
-    probed = ProbedMarginalObjective(objective, inner_idx, params, y0)
-    assert not probed.usable
-    _assert_system_matches_dense(probed, objective, params, inner_idx, (y0,))
-
-
-def test_probed_marginal_objective_recovers_blocks_of_size_three(monkeypatch):
+def test_batched_laplace_recovers_blocks_of_size_three():
     """Three group-specific terms per group give blocks of size three (three probes)."""
-
-    monkeypatch.setattr(ProbedMarginalObjective, "MIN_INNER_FOR_PROBE", 0)
     rng = np.random.default_rng(3)
     n_groups, n_obs = 4, 24
     group = np.tile(np.arange(n_groups), n_obs // n_groups)
@@ -260,19 +245,51 @@ def test_probed_marginal_objective_recovers_blocks_of_size_three(monkeypatch):
         pm.Normal("obs", mu=mu, sigma=1, observed=rng.normal(size=n_obs))
 
     switched, switches = add_switches(model, terms)
-    partition = get_term_partition(switched, terms)
-    objective = compile_marginal_mllk(switched, switched.initial_point(), partition, switches)
     initial_point = switched.initial_point()
+    partition = get_term_partition(switched, terms)
+    batched = BatchedMarginalObjective(switched, initial_point, partition, switches)
     keys = [key for key in initial_point for _ in range(np.size(initial_point[key]))]
     params = np.concatenate([np.ravel(initial_point[key]) for key in initial_point])
     inner_idx = np.where(np.char.endswith(np.array(keys), "_offset"))[0]
-    y0, y1 = rng.normal(size=(2, n_obs))
+    rows = (rng.normal(size=(1, n_obs)), rng.normal(size=(1, n_obs)))
 
-    probed = ProbedMarginalObjective(objective, inner_idx, params, y0, y1)
-    assert probed.usable
-    assert probed._directions.shape[1] == 3  # pylint: disable=protected-access
-    for pred in [(y0,), (y0, y1)]:
-        _assert_system_matches_dense(probed, objective, params, inner_idx, pred)
+    laplace = BatchedLaplace.from_structure(batched, inner_idx, params, rows)
+    assert laplace._directions.shape == (3, params.size)
+    _assert_blocks_match_dense(
+        laplace, batched, params + rng.normal(scale=0.3, size=params.size), rows, inner_idx
+    )
+
+
+def test_batched_laplace_uses_a_dense_block_for_crossed_effects():
+    """Crossed group terms couple all their levels: one dense block, probed coordinatewise."""
+    rng = np.random.default_rng(6)
+    n_obs = 30
+    levels = {"1|A": rng.integers(5, size=n_obs), "1|B": rng.integers(6, size=n_obs)}
+    with pm.Model() as model:
+        mu = 0.0
+        for term, index in levels.items():
+            sigma = pm.HalfNormal(f"{term}_sigma", sigma=1)
+            offset = pm.Normal(f"{term}_offset", mu=0, sigma=1, shape=int(index.max()) + 1)
+            mu = mu + pm.Deterministic(term, offset * sigma)[index]
+        pm.Normal("obs", mu=mu, sigma=1, observed=rng.normal(size=n_obs))
+
+    terms = list(levels)
+    switched, switches = add_switches(model, terms)
+    initial_point = switched.initial_point()
+    partition = get_term_partition(switched, terms)
+    batched = BatchedMarginalObjective(switched, initial_point, partition, switches)
+    keys = [key for key in initial_point for _ in range(np.size(initial_point[key]))]
+    params = np.concatenate([np.ravel(initial_point[key]) for key in initial_point])
+    inner_idx = np.where(np.char.endswith(np.array(keys), "_offset"))[0]
+    rows = (rng.normal(size=(1, n_obs)),)
+
+    laplace = BatchedLaplace.from_structure(batched, inner_idx, params, rows)
+    assert len(laplace._groups) == 1
+    assert laplace._groups[0].shape == (1, inner_idx.size)
+    assert laplace._directions.shape == (inner_idx.size, params.size)
+    _assert_blocks_match_dense(
+        laplace, batched, params + rng.normal(scale=0.3, size=params.size), rows, inner_idx
+    )
 
 
 def test_get_term_variables_excludes_nested_sigma_hyperprior():
@@ -294,17 +311,35 @@ def test_get_term_variables_excludes_nested_sigma_hyperprior():
     assert f"{term_name}_sigma_tau" not in active_vars
 
 
-def _batched_laplace_setup(probe_blocks):
-    from kulprit.projection.solver import BatchedLaplace  # pylint: disable=import-outside-toplevel
+def _hierarchical_laplace(params, rows, sigma_idx, inner_idx, intercept_idx):
+    """Closed-form Laplace profile of ``_hierarchical_model`` for one draw.
 
-    model = _hierarchical_model()
-    term_name = "1|Group"
-    switched, switches = add_switches(model, [term_name])
-    initial_point = switched.initial_point()
-    partition = get_term_partition(switched, [term_name])
-    dense = compile_marginal_mllk(switched, initial_point, partition, switches)
-    batched = BatchedMarginalObjective(switched, initial_point, partition, switches)
-    params, inner_idx = _inner_offset_indices(switched)
+    The cost is quadratic in the offsets ``b``: Gaussian rows with unit noise around
+    ``Intercept + sigma * b[group]`` plus a standard normal prior on ``b``, counted once.
+    """
+    group = np.array([0, 1, 2, 0, 1, 2])
+    sigma, intercept = np.exp(params[sigma_idx]), params[intercept_idx]
+    counts = len(rows) * np.bincount(group, minlength=3)
+    curvature = counts * sigma**2 + 1.0
+    residual_sums = sum(np.bincount(group, weights=row - intercept, minlength=3) for row in rows)
+    b_hat = sigma * residual_sums / curvature
+    cost = 0.5 * np.sum(b_hat**2) + 1.5 * np.log(2 * np.pi)
+    for row in rows:
+        cost += 0.5 * np.sum((row - intercept - sigma * b_hat[group]) ** 2)
+        cost += 0.5 * row.size * np.log(2 * np.pi)
+    laplace = cost + 0.5 * np.sum(np.log(curvature)) - 0.5 * inner_idx.size * np.log(2 * np.pi)
+    return laplace, b_hat
+
+
+@pytest.mark.parametrize("probe_blocks", [True, False])
+def test_batched_laplace_matches_closed_form_profile(probe_blocks):
+    """Batched Laplace values, inner modes and gradients match the closed-form profile."""
+    switched, batched, params, inner_idx = _hierarchical_setup()
+    keys = np.array(
+        [key for key, value in switched.initial_point().items() for _ in range(np.size(value))]
+    )
+    (sigma_idx,) = np.flatnonzero(keys == "1|Group_sigma_log__")
+    (intercept_idx,) = np.flatnonzero(keys == "Intercept")
     if probe_blocks:
         # each offset is its own block: one probe direction for all of them
         directions = np.zeros((1, params.size))
@@ -315,16 +350,7 @@ def _batched_laplace_setup(probe_blocks):
         directions[np.arange(inner_idx.size), inner_idx] = 1.0
         groups = [np.arange(inner_idx.size)[None]]
     laplace = BatchedLaplace(batched, inner_idx, groups, directions)
-    return dense, laplace, params, inner_idx
 
-
-@pytest.mark.parametrize("probe_blocks", [True, False])
-def test_batched_laplace_matches_per_draw_profile(probe_blocks):
-    """Batched Laplace values match the per-draw Newton profile; gradients match FD."""
-    # pylint: disable=import-outside-toplevel
-    from kulprit.projection.solver import _laplace_value, _newton_inner
-
-    dense, laplace, params, inner_idx = _batched_laplace_setup(probe_blocks)
     rng = np.random.default_rng(3)
     num_draws = 3
     starts = np.tile(params, (num_draws, 1))
@@ -333,22 +359,22 @@ def test_batched_laplace_matches_per_draw_profile(probe_blocks):
     rows = (rng.normal(size=(num_draws, 6)), rng.normal(size=(num_draws, 6)))
     values, grads, updated = laplace.value_grad(starts, rows)
 
-    probe = ProbedMarginalObjective(dense, inner_idx, params, (rows[0][0], rows[1][0]))
     for s in range(num_draws):
         pred = (rows[0][s], rows[1][s])
-        b_hat, value, logdet = _newton_inner(probe, starts[s], inner_idx, pred)
-        assert values[s] == pytest.approx(_laplace_value(value, logdet, inner_idx.size), rel=1e-6)
-        np.testing.assert_allclose(updated[s, inner_idx], b_hat, atol=1e-5)
 
-        def laplace_at(x, s=s):
-            return laplace.value_grad(x[None], (rows[0][s : s + 1], rows[1][s : s + 1]))[0][0]
+        def reference(x, pred=pred):
+            return _hierarchical_laplace(x, pred, sigma_idx, inner_idx, intercept_idx)
 
-        eps = 1e-5
+        value, b_hat = reference(starts[s])
+        assert values[s] == pytest.approx(value, rel=1e-8)
+        np.testing.assert_allclose(updated[s, inner_idx], b_hat, atol=1e-6)
+        eps = 1e-6
         for j in outer_idx:
             step = np.zeros(params.size)
             step[j] = eps
-            numeric = (laplace_at(starts[s] + step) - laplace_at(starts[s] - step)) / (2 * eps)
-            assert grads[s, j] == pytest.approx(numeric, rel=1e-4, abs=1e-6)
+            numeric = (reference(starts[s] + step)[0] - reference(starts[s] - step)[0]) / (2 * eps)
+            assert grads[s, j] == pytest.approx(numeric, rel=1e-5, abs=1e-6)
+        np.testing.assert_array_equal(grads[s, inner_idx], 0.0)
 
 
 class _QuadraticWithHoles:

@@ -13,14 +13,13 @@ from bambi import formula
 from kulprit.projection.arviz_io import check_idata, compute_loo, get_observed_data, get_pps
 from kulprit.projection.pymc_io import (
     add_switches,
+    BatchedLaplace,
     BatchedObjective,
     BatchedMarginalObjective,
-    compile_marginal_mllk,
     ComputeLogLikelihood,
     turn_off_terms,
     get_model_information,
     get_term_partition,
-    ProbedMarginalObjective,
 )
 from kulprit.projection.search_strategies import (
     user_path,
@@ -30,7 +29,7 @@ from kulprit.projection.search_strategies import (
     _missing_fixed_effect_for_group_term,
     _get_fixed_part,
 )
-from kulprit.projection.solver import BatchedLaplace, solve
+from kulprit.projection.solver import solve
 
 
 class ProjectionPredictive:
@@ -114,7 +113,6 @@ class ProjectionPredictive:
         # the projection objective, vectorized over draws
         self._neg_log_likelihood = BatchedObjective(self._pymc_model_sw, initial_point)
         self._pointwise_log_likelihood = ComputeLogLikelihood(self._pymc_model_sw, self._switches)
-        self._marginal_objective = None
         self._batched_marginal = None
         self._laplace_cache = {}
         self._marginal_start = None
@@ -399,10 +397,8 @@ class ProjectionPredictive:
 
         Returns
         -------
-        BatchedLaplace or None
-            The objective, or ``None`` when the inner Hessian has no recoverable block
-            structure and too many inner parameters for a dense block (e.g. crossed
-            effects with many levels); the projection is then done draw by draw.
+        BatchedLaplace
+            The objective.
         """
         key = tuple(inner_idx)
         if key not in self._laplace_cache:
@@ -479,25 +475,8 @@ class ProjectionPredictive:
         initial_guess = np.where(frozen, self._initial_guess, self._marginal_start)
         objective = self._neg_log_likelihood
         if inner_idx is not None:
-            # group effects are profiled out with a Laplace correction, for all draws at
-            # once when the inner Hessian has a recoverable structure (cached per inner
-            # set); otherwise draw by draw
+            # group effects are profiled out with a Laplace correction (cached per inner set)
             objective = self._batched_laplace(inner_idx, initial_guess, samples)
-            if objective is None:
-                if self._marginal_objective is None:
-                    self._marginal_objective = compile_marginal_mllk(
-                        self._pymc_model_sw,
-                        self._initial_point,
-                        self._term_partition,
-                        self._switches,
-                    )
-                objective = ProbedMarginalObjective(
-                    self._marginal_objective,
-                    inner_idx,
-                    initial_guess,
-                    samples[0],
-                    samples[1] if len(samples) > 1 else None,
-                )
 
         new_idata, loss = solve(
             objective,
@@ -507,7 +486,6 @@ class ProjectionPredictive:
             weights,
             self.tolerance,
             active_idx=active_idx,
-            inner_idx=inner_idx,
         )
 
         # Add observed data and log-likelihood to the projected InferenceData object
