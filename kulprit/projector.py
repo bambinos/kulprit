@@ -28,7 +28,7 @@ from kulprit.projection.search_strategies import (
     _get_fixed_part,
 )
 from kulprit.projection.solver import solve
-from kulprit.projection.structured import StructuredLaplace, StructuredMarginal
+from kulprit.projection.laplace import LaplaceObjective, GroupEffectsObjective
 
 
 class ProjectionPredictive:
@@ -112,7 +112,7 @@ class ProjectionPredictive:
         # the projection objective, vectorized over draws
         self._neg_log_likelihood = BatchedObjective(self._pymc_model_sw, initial_point)
         self._pointwise_log_likelihood = ComputeLogLikelihood(self._pymc_model_sw, self._switches)
-        self._structured_marginal = None
+        self._group_effects_objective = None
         self._laplace_cache = {}
         self._marginal_start = None
 
@@ -397,7 +397,7 @@ class ProjectionPredictive:
 
         Returns
         -------
-        StructuredLaplace
+        LaplaceObjective
             The objective.
         """
         key = tuple(inner_idx)
@@ -406,22 +406,22 @@ class ProjectionPredictive:
             rows = tuple(
                 np.asarray(row)[None] for row in (first if isinstance(first, tuple) else (first,))
             )
-            self._laplace_cache[key] = StructuredLaplace.from_structure(
-                self._get_structured_marginal(), inner_idx, initial_guess, rows
+            self._laplace_cache[key] = LaplaceObjective.from_structure(
+                self._get_group_effects_objective(), inner_idx, initial_guess, rows
             )
         return self._laplace_cache[key]
 
-    def _get_structured_marginal(self):
+    def _get_group_effects_objective(self):
         """Marginal objective for models with group-specific terms, built once."""
-        if self._structured_marginal is None:
-            self._structured_marginal = StructuredMarginal(
+        if self._group_effects_objective is None:
+            self._group_effects_objective = GroupEffectsObjective(
                 self._pymc_model_sw,
                 self._initial_point,
                 self._term_partition,
                 self._switches,
                 self._flat_keys,
             )
-        return self._structured_marginal
+        return self._group_effects_objective
 
     def _project(self, term_names, clusters=True):
         turn_off_terms(self._switches, self._ref_terms, term_names)
