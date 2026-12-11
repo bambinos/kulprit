@@ -10,11 +10,11 @@ from kulprit.projection.pymc_io import MAX_ELEMENTS
 
 
 def _evaluate(objective, params, rows):
-    """Values, gradients and parameters; ``BatchedLaplace`` updates the inner block.
+    """Values, gradients and parameters; ``LaplaceObjective`` updates the inner block.
 
     Parameters
     ----------
-    objective : BatchedObjective or BatchedLaplace
+    objective : BatchedObjective or LaplaceObjective
         The batched objective.
     params : array_like
         Parameters with shape ``(S, d)``.
@@ -41,7 +41,7 @@ def _seed_draw(objective, start, rows, active_idx, gtol):
 
     Parameters
     ----------
-    objective : BatchedObjective or BatchedLaplace
+    objective : BatchedObjective or LaplaceObjective
         The batched objective.
     start : array_like
         The full starting parameter vector, with shape ``(d,)``.
@@ -90,7 +90,7 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
 
     Parameters
     ----------
-    objective : BatchedObjective or BatchedLaplace
+    objective : BatchedObjective or LaplaceObjective
         The batched objective.
     starts : array_like
         Starting parameters with shape ``(S, d)``.
@@ -196,7 +196,7 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
 
     Parameters
     ----------
-    objective : BatchedObjective or BatchedLaplace
+    objective : BatchedObjective or LaplaceObjective
         The batched objective.
     preds : list
         The pseudo-observations, one array or tuple of arrays per draw.
@@ -275,9 +275,9 @@ def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_
 
     Parameters
     ----------
-    objective : BatchedObjective or BatchedLaplace
+    objective : BatchedObjective or LaplaceObjective
         The batched objective: ``BatchedObjective`` for submodels without group-specific
-        terms, ``BatchedLaplace`` (group effects profiled out) otherwise.
+        terms, ``LaplaceObjective`` (group effects profiled out) otherwise.
     preds : list
         The pseudo-observations, one array or tuple of arrays per draw.
     initial_guess : array_like
@@ -292,7 +292,7 @@ def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_
         The tolerance for the optimization procedure.
     active_idx : array_like, optional
         Flat indices of the parameters to optimize; the others keep their initial values
-        (inner parameters of ``BatchedLaplace`` are updated by the objective itself). If
+        (inner parameters of ``LaplaceObjective`` are updated by the objective itself). If
         ``None``, all parameters are optimized.
 
     Returns

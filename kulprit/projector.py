@@ -13,9 +13,7 @@ from bambi import formula
 from kulprit.projection.arviz_io import check_idata, compute_loo, get_observed_data, get_pps
 from kulprit.projection.pymc_io import (
     add_switches,
-    BatchedLaplace,
     BatchedObjective,
-    BatchedMarginalObjective,
     ComputeLogLikelihood,
     turn_off_terms,
     get_model_information,
@@ -30,6 +28,7 @@ from kulprit.projection.search_strategies import (
     _get_fixed_part,
 )
 from kulprit.projection.solver import solve
+from kulprit.projection.laplace import LaplaceObjective, GroupEffectsObjective
 
 
 class ProjectionPredictive:
@@ -113,7 +112,7 @@ class ProjectionPredictive:
         # the projection objective, vectorized over draws
         self._neg_log_likelihood = BatchedObjective(self._pymc_model_sw, initial_point)
         self._pointwise_log_likelihood = ComputeLogLikelihood(self._pymc_model_sw, self._switches)
-        self._batched_marginal = None
+        self._group_effects_objective = None
         self._laplace_cache = {}
         self._marginal_start = None
 
@@ -383,46 +382,46 @@ class ProjectionPredictive:
             size += n_elem
         return start
 
-    def _batched_laplace(self, inner_idx, initial_guess, samples):
-        """Batched Laplace objective for a set of inner parameters, cached per set.
+    def _laplace(self, inner_idx, initial_guess, samples):
+        """Laplace objective for a set of inner parameters, cached per set.
 
         Parameters
         ----------
         inner_idx : array_like
             Flat indices of the inner (group-effect) parameters of the submodel.
         initial_guess : array_like
-            The initial guess of the submodel, used to detect the Hessian block structure.
+            The initial guess of the submodel, near which the Hessian structure is checked.
         samples : list
-            The pseudo-observations of the projection; the first one is used for detection.
+            The posterior predictive samples of the projection; the first one is used for the
+            check.
 
         Returns
         -------
-        BatchedLaplace
+        LaplaceObjective
             The objective.
         """
         key = tuple(inner_idx)
         if key not in self._laplace_cache:
-            batched = self._get_batched_marginal()
             first = samples[0]
             rows = tuple(
-                np.asarray(row, dtype=batched.obs_dtype)[None]
-                for row in (first if isinstance(first, tuple) else (first,))
+                np.asarray(row)[None] for row in (first if isinstance(first, tuple) else (first,))
             )
-            self._laplace_cache[key] = BatchedLaplace.from_structure(
-                batched, inner_idx, initial_guess, rows
+            self._laplace_cache[key] = LaplaceObjective.from_structure(
+                self._get_group_effects_objective(), inner_idx, initial_guess, rows
             )
         return self._laplace_cache[key]
 
-    def _get_batched_marginal(self):
-        """Batched marginal objective for models with group-specific terms, built once."""
-        if self._batched_marginal is None:
-            self._batched_marginal = BatchedMarginalObjective(
+    def _get_group_effects_objective(self):
+        """Marginal objective for models with group-specific terms, built once."""
+        if self._group_effects_objective is None:
+            self._group_effects_objective = GroupEffectsObjective(
                 self._pymc_model_sw,
                 self._initial_point,
                 self._term_partition,
                 self._switches,
+                self._flat_keys,
             )
-        return self._batched_marginal
+        return self._group_effects_objective
 
     def _project(self, term_names, clusters=True):
         turn_off_terms(self._switches, self._ref_terms, term_names)
@@ -476,7 +475,7 @@ class ProjectionPredictive:
         objective = self._neg_log_likelihood
         if inner_idx is not None:
             # group effects are profiled out with a Laplace correction (cached per inner set)
-            objective = self._batched_laplace(inner_idx, initial_guess, samples)
+            objective = self._laplace(inner_idx, initial_guess, samples)
 
         new_idata, loss = solve(
             objective,
