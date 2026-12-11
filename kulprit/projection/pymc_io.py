@@ -18,6 +18,7 @@ from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.tensor import tensor
 from pytensor.graph import ancestors
 from pytensor.graph.replace import vectorize_graph
+from pytensor.graph.rewriting.utils import rewrite_graph
 
 
 class BatchedObjective:
@@ -53,7 +54,9 @@ class BatchedObjective:
         self.obs_dtype = obs_rvs.type.dtype
         batch_params = pt.matrix("batch_params", dtype=raveled_inp.type.dtype)
         batch_rows = pt.tensor(dtype=self.obs_dtype, shape=(None, *new_y_value.type.shape))
-        batch_cost = vectorize_graph(-logp, {raveled_inp: batch_params, new_y_value: batch_rows})
+        batch_cost = _simplify(
+            vectorize_graph(-logp, {raveled_inp: batch_params, new_y_value: batch_rows})
+        )
         batch_grad = pytensor.grad(batch_cost.sum(), batch_params)
         self._function = _compile([batch_params, batch_rows], [batch_cost, batch_grad])
 
@@ -106,6 +109,11 @@ def _compile(inputs, outputs):
     compiled = compile_pymc_fn(inputs, outputs, on_unused_input="ignore")
     compiled.trust_input = True
     return compiled
+
+
+def _simplify(cost):
+    """Rewrite a cost before differentiating it: smaller derivative graphs compile faster."""
+    return rewrite_graph(cost, include=("canonicalize", "stabilize"))
 
 
 def _blocks_from_support(mat, rel_eps=1e-10):
@@ -215,7 +223,9 @@ class BatchedMarginalObjective:
         batch_w = pt.vector("batch_prior_weight", dtype="float64")
         batch_t = pt.matrix("batch_tangent", dtype=x.type.dtype)
         batch_c = pt.matrix("batch_contraction", dtype=x.type.dtype)
-        batch_cost = vectorize_graph(cost, {x: batch_x, y_value: batch_y, prior_weight: batch_w})
+        batch_cost = _simplify(
+            vectorize_graph(cost, {x: batch_x, y_value: batch_y, prior_weight: batch_w})
+        )
         batch_grad = pytensor.grad(batch_cost.sum(), batch_x, disconnected_inputs="ignore")
         batch_hv = pytensor.gradient.pushforward(
             batch_grad, batch_x, tangents=batch_t, disconnected_outputs="ignore"
