@@ -1,184 +1,309 @@
 """optimization module."""
 
+import warnings
+
 from arviz import from_dict
 import numpy as np
 from scipy.optimize import minimize
 
+from kulprit.projection.pymc_io import MAX_ELEMENTS
 
-def _solve_blocks(blocks, grad=None, shift=0.0):
-    """Newton step and log-determinant for a block-diagonal Hessian.
+
+def _evaluate(objective, params, rows):
+    """Values, gradients and parameters; ``BatchedLaplace`` updates the inner block.
 
     Parameters
     ----------
-    blocks : list of (index, matrices) pairs
-        Each ``matrices`` is a stack of symmetric blocks that act on ``grad[index]``.
-    grad : array_like, optional
-        The gradient corresponding to the blocks. If ``None``, the step is not computed.
-    shift : float, optional
-        A shift added to the diagonal of each block to ensure positive definiteness.
+    objective : BatchedObjective or BatchedLaplace
+        The batched objective.
+    params : array_like
+        Parameters with shape ``(S, d)``.
+    rows : tuple of array_like
+        Pseudo-observations, each with a leading draw dimension of size ``S``.
 
     Returns
     -------
-    step : array_like or None
-        The Newton step corresponding to the blocks, or ``None`` if ``grad`` is ``None``.
-    logdet : float
-        The log-determinant of the block-diagonal Hessian.
+    value : array_like
+        Objective values with shape ``(S,)``.
+    grad : array_like
+        Gradients with shape ``(S, d)``.
+    params : array_like
+        The parameters, updated by the objective if it profiles inner parameters.
     """
-    step = None if grad is None else np.empty_like(grad)
-    logdet = 0.0
-    for idx, mats in blocks:
-        mats = mats + shift * np.eye(mats.shape[-1])
-        chol = np.linalg.cholesky(mats)
-        logdet += 2.0 * float(np.sum(np.log(np.diagonal(chol, axis1=-2, axis2=-1))))
-        if grad is not None:
-            step[idx] = -np.linalg.solve(mats, grad[idx][..., None])[..., 0]
-    return step, logdet
+    out = objective.value_grad(params, rows)
+    if len(out) == 3:
+        return out
+    return out[0], out[1], params
 
 
-def _blocks_logdet(blocks):
-    """Log-determinant of the block Hessian, or ``None`` if not positive definite or finite."""
-    try:
-        logdet = _solve_blocks(blocks)[1]
-    except np.linalg.LinAlgError:
-        return None
-    return logdet if np.isfinite(logdet) else None
-
-
-def _newton_inner(objective, full, inner_idx, pred, max_iter=50, decrement_tol=1e-6):
-    """Damped Newton minimization of the objective over the inner parameters.
+def _seed_draw(objective, start, rows, active_idx, gtol):
+    """Solve one draw with BFGS; its optimum and curvature seed the other draws.
 
     Parameters
     ----------
-    objective : callable
-        The objective function to minimize. Should return the value, gradient, and block Hessians.
+    objective : BatchedObjective or BatchedLaplace
+        The batched objective.
+    start : array_like
+        The full starting parameter vector, with shape ``(d,)``.
+    rows : tuple of array_like
+        Pseudo-observations of the draw, each with a leading dimension of size 1.
+    active_idx : array_like
+        Indices of the parameters to optimize.
+    gtol : float
+        Gradient-norm tolerance of the BFGS solve.
+
+    Returns
+    -------
     full : array_like
-        The full parameter vector, including both inner and outer parameters.
-    inner_idx : array_like
-        Indices of the inner parameters to optimize.
-    pred : array_like
-        Predictor variables or other fixed inputs to the objective function.
-    max_iter : int, optional
-        Maximum number of Newton iterations.
-    decrement_tol : float, optional
-        Tolerance for the Newton decrement to determine convergence.
-
-    Returns
-    -------
-    z : array_like
-        The optimized inner parameters.
-    value : float
-        The value of the objective function at the optimum.
-    logdet : float or None
-        The log-determinant of the block Hessian at the optimum, or ``None``
-        if not positive definite.
+        The full parameter vector at the optimum.
+    hess_inv : array_like
+        The BFGS inverse-Hessian approximation over the active parameters, or the
+        identity if it is not finite and positive definite.
     """
+    state = start.copy()
 
-    def make_trial(z):
-        trial = full.copy()
-        trial[inner_idx] = z
-        return trial
+    def fun(z):
+        params = state.copy()
+        params[active_idx] = z
+        value, grad, updated = _evaluate(objective, params[None], rows)
+        if not np.isfinite(value[0]):
+            return np.inf, np.zeros_like(z)
+        state[:] = updated[0]
+        return value[0], grad[0, active_idx]
 
-    z = full[inner_idx].copy()
-    value, grad, blocks = objective.system(make_trial(z), pred)
-    for _ in range(max_iter):
-        if not (np.isfinite(grad).all() and all(np.isfinite(mats).all() for _, mats in blocks)):
-            break
-        shift = 0.0
-        while True:
-            try:
-                step, logdet = _solve_blocks(blocks, grad, shift)
-                break
-            except np.linalg.LinAlgError:
-                scale = max(float(np.abs(mats).max()) for _, mats in blocks)
-                shift = max(2.0 * shift, 1e-3 * scale, 1e-8)
-        slope = float(grad @ step)
-        if shift == 0.0 and -0.5 * slope < decrement_tol:
-            return z, value, logdet if np.isfinite(logdet) else None
-        scale = 1.0
-        while True:
-            candidate = z + scale * step
-            new_value, new_grad, new_blocks = objective.system(make_trial(candidate), pred)
-            if np.isfinite(new_value) and new_value <= value + 1e-4 * scale * slope:
-                break
-            scale *= 0.5
-            if scale < 1e-8:
-                return z, value, _blocks_logdet(blocks)
-        z, value, grad, blocks = candidate, new_value, new_grad, new_blocks
-    return z, value, _blocks_logdet(blocks)
+    opt = minimize(fun, start[active_idx], jac=True, method="BFGS", options={"gtol": gtol})
+    full = state.copy()
+    full[active_idx] = opt.x
+    _, _, updated = _evaluate(objective, full[None], rows)
+    full = updated[0]
+    hess_inv = np.asarray(opt.hess_inv)
+    if not (np.all(np.isfinite(hess_inv)) and np.all(np.linalg.eigvalsh(hess_inv) > 0)):
+        hess_inv = np.eye(active_idx.size)
+    return full, hess_inv
 
 
-def _laplace_value(neg_phi, logdet, n_inner):
-    """Laplace-corrected negative marginal log-probability of the inner parameters.
+def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, max_iter=200):
+    """Per-draw BFGS, vectorized over draws.
+
+    A draw stops when its decrement ``g' H g / 2`` falls below ``decrement_tol`` or its
+    line search stalls.
 
     Parameters
     ----------
-    neg_phi : float
-        The negative log-probability of the inner parameters at the mode.
-    logdet : float or None
-        The log-determinant of the inner block of the Hessian at the mode.
-    n_inner : int
-        The number of inner parameters.
+    objective : BatchedObjective or BatchedLaplace
+        The batched objective.
+    starts : array_like
+        Starting parameters with shape ``(S, d)``.
+    rows : tuple of array_like
+        Pseudo-observations, each with a leading draw dimension of size ``S``.
+    active_idx : array_like
+        Indices of the parameters to optimize.
+    hess_inv : array_like
+        Initial inverse-Hessian approximation over the active parameters, shared by all
+        draws.
+    decrement_tol : float
+        Convergence tolerance on the BFGS decrement.
+    max_iter : int, optional
+        Maximum number of BFGS iterations.
 
     Returns
     -------
-    float
-        The Laplace-corrected negative marginal log-probability of the inner parameters.
-        If the log-determinant is not finite, returns infinity.
+    params : array_like
+        The optimized parameters, with shape ``(S, d)``.
+    values : array_like
+        The objective values at the optimum, with shape ``(S,)``.
     """
-    if logdet is None or not np.isfinite(logdet):
-        return np.inf
-    return float(neg_phi) + 0.5 * logdet - 0.5 * n_inner * np.log(2.0 * np.pi)
+    num_draws, n_active = starts.shape[0], active_idx.size
+    values, grads, params = _evaluate(objective, starts.copy(), rows)
+    params = params.copy()
+    grads = grads[:, active_idx]
+    hess_inv = np.broadcast_to(hess_inv, (num_draws, n_active, n_active)).copy()
+    running = np.isfinite(values)
+    eye = np.eye(n_active)
+
+    for _ in range(max_iter):
+        idx = np.flatnonzero(running)
+        if idx.size == 0:
+            break
+        grad = grads[idx]
+        step = -np.einsum("sij,sj->si", hess_inv[idx], grad)
+        slope = np.einsum("si,si->s", grad, step)
+        # restart from steepest descent where the approximation lost positive definiteness
+        reset = ~(slope < 0)
+        if reset.any():
+            hess_inv[idx[reset]] = eye
+            step[reset] = -grad[reset]
+            slope[reset] = -np.einsum("si,si->s", grad[reset], grad[reset])
+        converged = -0.5 * slope < decrement_tol
+        running[idx[converged]] = False
+        keep = ~converged
+        idx, step, slope, grad = idx[keep], step[keep], slope[keep], grad[keep]
+        if idx.size == 0:
+            break
+
+        # backtracking line search; the first step is capped to keep draws near the data
+        alpha = np.minimum(1.0, 2.0 / np.maximum(np.linalg.norm(step, axis=1), 1e-300))
+        pending = np.ones(idx.size, dtype=bool)
+        new_params = params[idx].copy()
+        new_values = np.full(idx.size, np.inf)
+        new_grads = np.zeros_like(grad)
+        sub_rows = tuple(row[idx] for row in rows)
+        while pending.any():
+            trial = params[idx[pending]].copy()
+            trial[:, active_idx] += alpha[pending, None] * step[pending]
+            trial_values, trial_grads, trial = _evaluate(
+                objective, trial, tuple(row[pending] for row in sub_rows)
+            )
+            accept = trial_values <= values[idx[pending]] + 1e-4 * alpha[pending] * slope[pending]
+            accept &= np.isfinite(trial_values) & np.isfinite(trial_grads).all(axis=1)
+            where = np.flatnonzero(pending)
+            accepted = where[accept]
+            new_params[accepted] = trial[accept]
+            new_values[accepted] = trial_values[accept]
+            new_grads[accepted] = trial_grads[accept][:, active_idx]
+            pending[accepted] = False
+            alpha[pending] *= 0.5
+            stalled = pending & (alpha < 1e-10)
+            running[idx[stalled]] = False
+            pending &= ~stalled
+
+        moved = np.isfinite(new_values)
+        idx, step, alpha, grad = idx[moved], step[moved], alpha[moved], grad[moved]
+        new_params, new_values, new_grads = new_params[moved], new_values[moved], new_grads[moved]
+
+        # BFGS update of the inverse Hessian, skipped where the curvature condition fails
+        s_vec = alpha[:, None] * step
+        y_vec = new_grads - grad
+        s_dot_y = np.einsum("si,si->s", s_vec, y_vec)
+        update = s_dot_y > 1e-12 * np.linalg.norm(s_vec, axis=1) * np.linalg.norm(y_vec, axis=1)
+        rho = np.where(update, 1.0 / np.where(update, s_dot_y, 1.0), 0.0)
+        left = eye - rho[:, None, None] * s_vec[:, :, None] * y_vec[:, None, :]
+        updated = left @ hess_inv[idx] @ left.transpose(0, 2, 1)
+        updated += rho[:, None, None] * s_vec[:, :, None] * s_vec[:, None, :]
+        hess_inv[idx] = np.where(update[:, None, None], updated, hess_inv[idx])
+
+        params[idx] = new_params
+        values[idx] = new_values
+        grads[idx] = new_grads
+
+    return params, values
 
 
-def solve(
-    objective,
-    preds,
-    initial_guess,
-    var_info,
-    weights,
-    tolerance,
-    active_idx=None,
-    inner_idx=None,
-):
-    """The primary projection method in the procedure.
+def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
+    """Project every draw with batched BFGS, seeded by draw 0.
 
-    Parameters:
+    Draws not finite at the seed are restarted from ``initial_guess``.
+
+    Parameters
     ----------
-    objective: Callable or ProbedMarginalObjective
-        The objective function to be minimized. With ``inner_idx`` it must provide
-        ``system(params, pred)`` returning the value, the inner gradient and the inner
-        Hessian blocks (see ``ProbedMarginalObjective``).
-    preds: array
-        The predictions of the reference model
-    initial_guess: array
-        The initial guess for the optimization
-    var_info: dict
-        The dictionary containing the size and transformation of the variables
-    weights: array or None
-        The weights for the clustered predictions, if None, the loss is computed as the mean
-        of the objectives, i.e the weights are assumed to be the same for all predictions.
-    tolerance: float
+    objective : BatchedObjective or BatchedLaplace
+        The batched objective.
+    preds : list
+        The pseudo-observations, one array or tuple of arrays per draw.
+    initial_guess : array_like
+        The initial guess for the optimization, with shape ``(d,)``.
+    active_idx : array_like
+        Indices of the parameters to optimize.
+    tolerance : float
         The tolerance for the optimization procedure.
-    active_idx: array of int or None
-        Flat indices of the parameters that are allowed to be optimized. Excluded
-        parameters are kept at their initial values. If None, all parameters are active.
-    inner_idx: array of int or None
-        Flat indices of the group-effect parameters profiled out with the Laplace
-        correction; disjoint from ``active_idx``. If None or empty, the objective is
-        optimized directly.
 
-    Returns:
+    Returns
     -------
-        new_idata: arviz.InferenceData
-        loss: float
+    params : array_like
+        The projected parameters, with shape ``(S, d)``.
+    values : array_like
+        The objective values, with shape ``(S,)``; ``inf`` for failed draws.
     """
-    num_samples = len(preds)
-    full_dim = len(initial_guess)
-    posterior_array = np.zeros((num_samples, full_dim))
-    objectives = np.zeros(num_samples)
+    arity = len(preds[0]) if isinstance(preds[0], tuple) else 1
+    rows = tuple(
+        np.stack([pred[k] if isinstance(pred, tuple) else pred for pred in preds]).astype(
+            objective.obs_dtype, copy=False
+        )
+        for k in range(arity)
+    )
+    num_draws = rows[0].shape[0]
+    row_size = sum(int(np.prod(row.shape[1:])) for row in rows)
+    chunk = max(1, MAX_ELEMENTS // max(row_size, 1))
+    decrement_tol = 1e-4 * tolerance
 
+    start, hess_inv = _seed_draw(
+        objective,
+        np.asarray(initial_guess, dtype=float),
+        tuple(row[:1] for row in rows),
+        active_idx,
+        gtol=1e-6 * tolerance,
+    )
+    params = np.empty((num_draws, start.size))
+    values = np.empty(num_draws)
+    for begin in range(0, num_draws, chunk):
+        end = min(begin + chunk, num_draws)
+        params[begin:end], values[begin:end] = _batched_bfgs(
+            objective,
+            np.tile(start, (end - begin, 1)),
+            tuple(row[begin:end] for row in rows),
+            active_idx,
+            hess_inv,
+            decrement_tol,
+        )
+
+    # restart draws that are not finite at the seed
+    failed = np.flatnonzero(~np.isfinite(values))
+    for begin in range(0, failed.size, chunk):
+        idx = failed[begin : begin + chunk]
+        params[idx], values[idx] = _batched_bfgs(
+            objective,
+            np.tile(np.asarray(initial_guess, dtype=float), (idx.size, 1)),
+            tuple(row[idx] for row in rows),
+            active_idx,
+            hess_inv,
+            decrement_tol,
+        )
+    n_failed = int((~np.isfinite(values)).sum())
+    if n_failed:
+        warnings.warn(
+            f"The projection failed for {n_failed} of {num_draws} draws: their objective is "
+            "not finite at the starting points. They are excluded from the projected "
+            "posterior and from the loss."
+        )
+    return params, values
+
+
+def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_idx=None):
+    """Project the reference posterior predictive draws onto a submodel.
+
+    Draws whose projection fails are dropped, with a warning.
+
+    Parameters
+    ----------
+    objective : BatchedObjective or BatchedLaplace
+        The batched objective: ``BatchedObjective`` for submodels without group-specific
+        terms, ``BatchedLaplace`` (group effects profiled out) otherwise.
+    preds : list
+        The pseudo-observations, one array or tuple of arrays per draw.
+    initial_guess : array_like
+        The initial guess for the optimization, with shape ``(d,)``.
+    var_info : dict
+        Variable names to ``(shape, size, transformation, inverse)``, from
+        ``get_model_information``.
+    weights : array_like or None
+        The weights of the cluster representatives. If ``None``, the draws are equally
+        weighted and the projected posterior is returned.
+    tolerance : float
+        The tolerance for the optimization procedure.
+    active_idx : array_like, optional
+        Flat indices of the parameters to optimize; the others keep their initial values
+        (inner parameters of ``BatchedLaplace`` are updated by the objective itself). If
+        ``None``, all parameters are optimized.
+
+    Returns
+    -------
+    new_idata : arviz.InferenceData or None
+        The projected posterior, or ``None`` when ``weights`` are given.
+    loss : float
+        Half the mean objective over draws, or its weighted sum when ``weights`` are given.
+    """
     if active_idx is None:
-        active_idx = np.arange(full_dim)
+        active_idx = np.arange(len(initial_guess))
     else:
         active_idx = np.asarray(active_idx, dtype=int)
 
@@ -188,58 +313,22 @@ def solve(
             "Check term-to-variable mapping and base terms."
         )
 
-    if inner_idx is None:
-        inner_idx = np.array([], dtype=int)
-    else:
-        inner_idx = np.asarray(inner_idx, dtype=int)
-
-    use_laplace = inner_idx.size > 0
-    inner_state = initial_guess[inner_idx].copy()
-
-    guess = initial_guess[active_idx].copy()
-
-    def profile(active_params, pred):
-        """Laplace value of the inner-profiled objective, updating the inner warm start."""
-        full = initial_guess.copy()
-        full[inner_idx] = inner_state
-        full[active_idx] = active_params
-        b_hat, value, logdet = _newton_inner(objective, full, inner_idx, pred)
-        inner_state[:] = b_hat
-        full[inner_idx] = b_hat
-        return full, _laplace_value(value, logdet, inner_idx.size)
-
-    def objective_active(active_params, pred):
-        """Objective function restricted to the active parameters."""
-        if use_laplace:
-            return profile(active_params, pred)[1]
-        full = initial_guess.copy()
-        full[active_idx] = active_params
-        return objective(full, *(pred if isinstance(pred, tuple) else (pred,)))
-
-    direc = None
-    for idx, pred in enumerate(preds):
-        if idx == 0:
-            tol = tolerance / 1000
-        else:
-            tol = tolerance
-        opt = minimize(
-            objective_active,
-            args=(pred,),
-            x0=guess,
-            method="powell",
-            tol=tol,
-            options={"direc": direc},
+    posterior_array, objectives = _solve_batched(
+        objective, preds, initial_guess, active_idx, tolerance
+    )
+    # drop the draws whose projection failed (``_solve_batched`` warns about them)
+    keep = np.isfinite(objectives)
+    if not keep.any():
+        raise RuntimeError(
+            "The projection failed for every draw: the objective is not finite at the "
+            "starting points."
         )
-        direc = opt.direc
-
-        if use_laplace:
-            full, objectives[idx] = profile(opt.x, pred)
-        else:
-            full = initial_guess.copy()
-            full[active_idx] = opt.x
-            objectives[idx] = opt.fun
-        posterior_array[idx] = full
-        guess = opt.x
+    if not keep.all():
+        posterior_array, objectives = posterior_array[keep], objectives[keep]
+        if np.ndim(weights) > 0:
+            weights = np.asarray(weights)[keep]
+            weights = weights / weights.sum()
+    num_samples = len(objectives)
 
     if weights is None:
         posterior_dict = {}

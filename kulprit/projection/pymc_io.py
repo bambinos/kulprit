@@ -3,6 +3,7 @@
 import warnings
 import numpy as np
 import pytensor
+import pytensor.tensor as pt
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -11,165 +12,108 @@ from pymc.backends.arviz import apply_function_over_dataset, coords_and_dims_for
 from pymc.logprob.utils import ParameterValueError
 from pymc.model.transform.conditioning import remove_value_transforms
 from pymc.util import is_transformed_name, get_untransformed_name
-from pymc.pytensorf import join_nonshared_inputs
+from pymc.pytensorf import join_nonshared_inputs, compile as compile_pymc_fn
 from pytensor import function, shared
 from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.tensor import tensor
-from pytensor.graph import ancestors, clone_replace
+from pytensor.graph import ancestors
+from pytensor.graph.replace import vectorize_graph
+from pytensor.graph.rewriting.utils import rewrite_graph
 
 
-def compile_mllk(model, initial_point):
-    """
-    Compile the log-likelihood function for the model to be able to condition on both
-    data and parameters.
+class BatchedObjective:
+    """Negative log-likelihood of pseudo-observations, vectorized over them.
+
+    Each draw has its own parameter vector. The arrays of a tuple of pseudo-observations
+    share the parameters of their draw and their log-likelihoods are summed. A draw whose
+    parameters under- or overflow gets an infinite value instead of failing the batch.
 
     Parameters
     ----------
     model : pymc.Model
-        The PyMC model for which to compile the log-likelihood.
+        The (switched) reference model.
     initial_point : dict
-        A dictionary mapping model variables to their initial values.
-
-    Returns
-    -------
-    fmodel : callable
-        A function that takes parameters and one or two pseudo-observations and
-        returns the sum of their negative log-likelihoods. For a pair, the
-        observations remain separate while parameter-dependent graph operations
-        can be shared.
+        The model's initial point.
     """
-    obs_rvs = model.observed_RVs[0]
-    new_y_value = obs_rvs.type()
-    original_value = model.rvs_to_values.get(obs_rvs)
-    model.rvs_to_values[obs_rvs] = new_y_value
 
-    vars_ = model.value_vars
+    def __init__(self, model, initial_point):
+        obs_rvs = model.observed_RVs[0]
+        new_y_value = obs_rvs.type()
+        original_value = model.rvs_to_values.get(obs_rvs)
+        model.rvs_to_values[obs_rvs] = new_y_value
+        try:
+            [logp], raveled_inp = join_nonshared_inputs(
+                point=initial_point, outputs=[model.datalogp], inputs=model.value_vars
+            )
+        finally:
+            if original_value is None:
+                del model.rvs_to_values[obs_rvs]
+            else:
+                model.rvs_to_values[obs_rvs] = original_value
 
-    try:
-        [logp], raveled_inp = join_nonshared_inputs(
-            point=initial_point, outputs=[model.datalogp], inputs=vars_
+        self.obs_dtype = obs_rvs.type.dtype
+        batch_params = pt.matrix("batch_params", dtype=raveled_inp.type.dtype)
+        batch_rows = pt.tensor(dtype=self.obs_dtype, shape=(None, *new_y_value.type.shape))
+        batch_cost = _simplify(
+            vectorize_graph(-logp, {raveled_inp: batch_params, new_y_value: batch_rows})
         )
-        rv_logp_fn = function([raveled_inp, new_y_value], logp)
-        rv_logp_fn.trust_input = True
-        second_y_value = obs_rvs.type()
-        second_logp = clone_replace(logp, replace={new_y_value: second_y_value})
-        paired_logp_fn = function([raveled_inp, new_y_value, second_y_value], logp + second_logp)
-        paired_logp_fn.trust_input = True
+        batch_grad = pytensor.grad(batch_cost.sum(), batch_params)
+        self._function = _compile([batch_params, batch_rows], [batch_cost, batch_grad])
 
-        def fmodel(params, *pred):
-            try:
-                if len(pred) == 2:
-                    return -paired_logp_fn(params, pred[0], pred[1])
-                return -(rv_logp_fn(params, pred[0]))
-            except ParameterValueError:
-                # Handle floating-point edge cases underflow/overflow for extreme values on the
-                # transformed unbounded scale.
-                return np.inf
+    def _evaluate(self, params, rows):
+        """Evaluate the compiled function, isolating draws that raise a parameter check."""
+        try:
+            value, grad = self._function(params, rows)
+        except ParameterValueError:
+            if len(params) == 1:
+                return np.array([np.inf]), np.zeros_like(params)
+            outs = [self._evaluate(params[s : s + 1], rows[s : s + 1]) for s in range(len(params))]
+            value = np.concatenate([out[0] for out in outs])
+            grad = np.concatenate([out[1] for out in outs])
+        return value, grad
 
-        return fmodel
-    finally:
-        if original_value is None:
-            del model.rvs_to_values[obs_rvs]
-        else:
-            model.rvs_to_values[obs_rvs] = original_value
+    def value_grad(self, params, rows):
+        """Values and gradients of the objective for a batch of draws.
 
+        Parameters
+        ----------
+        params : array_like
+            Parameters, one row per draw, with shape ``(S, d)``.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``. The
+            log-likelihoods of the arrays of a draw are summed.
 
-def _as_rows(pred):
-    """Flatten pseudo-observation rows into a tuple of single arrays.
-
-    Parameters
-    ----------
-    pred : array or tuple of arrays
-        The pseudo-observation rows to be flattened.
-
-    Returns
-    -------
-    tuple of arrays
-        The flattened pseudo-observation rows.
-    """
-    if isinstance(pred, np.ndarray):
-        return (pred,)
-    rows = []
-    for item in pred:
-        if isinstance(item, (tuple, list)):
-            rows.extend(item)
-        else:
-            rows.append(item)
-    return tuple(rows)
+        Returns
+        -------
+        value : array_like
+            Objective values with shape ``(S,)``; ``inf`` where not finite.
+        grad : array_like
+            Gradients with shape ``(S, d)``.
+        """
+        n_rows, num_draws = len(rows), len(params)
+        stacked = np.array(np.concatenate([params] * n_rows), dtype=float, order="C")
+        stacked_rows = np.array(np.concatenate(rows), dtype=self.obs_dtype, order="C")
+        value, grad = self._evaluate(stacked, stacked_rows)
+        value = value.reshape(n_rows, num_draws).sum(axis=0)
+        grad = grad.reshape(n_rows, num_draws, -1).sum(axis=0)
+        value = np.where(np.isnan(value), np.inf, value)
+        return value, grad
 
 
-_PRIOR_ON = np.array(1.0)
-_PRIOR_OFF = np.array(0.0)
+# batched calls are split over draws so that no input array exceeds this many entries
+MAX_ELEMENTS = 2**22
 
 
-class _LazyFunction:
-    """Compile a PyTensor function on first call.
-
-    Each variant of the objective is only compiled if it is actually used.
-    """
-
-    def __init__(self, inputs, outputs):
-        self._inputs = inputs
-        self._outputs = outputs
-        self._compiled = None
-
-    def __call__(self, *args):
-        if self._compiled is None:
-            self._compiled = function(self._inputs, self._outputs, on_unused_input="ignore")
-            self._compiled.trust_input = True
-        return self._compiled(*args)
+def _compile(inputs, outputs):
+    """Compile a batched function; failed parameter checks become ``-inf``, not errors."""
+    compiled = compile_pymc_fn(inputs, outputs, on_unused_input="ignore")
+    compiled.trust_input = True
+    return compiled
 
 
-class MarginalObjective:
-    """Negative log pseudo-likelihood plus group-effect priors, with derivatives.
-
-    Only group-effect priors are included, so the remaining parameters are fitted by
-    maximum likelihood. ``dense`` returns value, gradient and full Hessian;
-    ``probe`` returns value, gradient and Hessian-vector products along given
-    directions. Variants compile lazily. A pseudo-observation is one array or a
-    tuple of rows; the prior is counted once.
-
-    Parameters
-    ----------
-    dense : callable
-        Function returning value, gradient and full Hessian.
-    make_probe : callable or None
-        Function returning a probe for Hessian-vector products, or None if not available.
-
-    Returns
-    -------
-    MarginalObjective
-        An object representing the marginal objective with dense and probe variants.
-    """
-
-    def __init__(self, dense, make_probe=None):
-        self._dense = dense
-        self._make_probe = make_probe
-        self._probes = {}
-
-    @property
-    def has_probe(self):
-        """True when the Hessian-vector probe variant is available."""
-        return self._make_probe is not None
-
-    @staticmethod
-    def _accumulate(function_, params, pred, *extra):
-        total = None
-        for k, row in enumerate(_as_rows(pred)):
-            out = function_(params, row, _PRIOR_ON if k == 0 else _PRIOR_OFF, *extra)
-            total = out if total is None else [acc + new for acc, new in zip(total, out)]
-        return total
-
-    def dense(self, params, pred):
-        """Value, gradient and dense Hessian at ``params``."""
-        return self._accumulate(self._dense, params, pred)
-
-    def probe(self, params, pred, directions):
-        """Value, gradient and Hessian products along the columns of ``directions``."""
-        n_directions = directions.shape[1]
-        if n_directions not in self._probes:
-            self._probes[n_directions] = self._make_probe(n_directions)
-        return self._accumulate(self._probes[n_directions], params, pred, *directions.T)
+def _simplify(cost):
+    """Rewrite a cost before differentiating it: smaller derivative graphs compile faster."""
+    return rewrite_graph(cost, include=("canonicalize", "stabilize"))
 
 
 def _blocks_from_support(mat, rel_eps=1e-10):
@@ -180,116 +124,11 @@ def _blocks_from_support(mat, rel_eps=1e-10):
     return np.split(order, np.cumsum(np.bincount(labels))[:-1])
 
 
-def _blocks_to_dense(blocks, size):
-    """Scatter ``(index, matrices)`` blocks into a dense ``size`` x ``size`` matrix."""
-    dense = np.zeros((size, size))
-    for idx, mats in blocks:
-        dense[idx[:, :, None], idx[:, None, :]] = mats
-    return dense
+def _marginal_cost_graph(model, initial_point, term_partition, switches):
+    """Symbolic projection cost for a model with group-specific terms.
 
-
-class ProbedMarginalObjective:
-    """Inner-parameter system (value, gradient, Hessian blocks) for the Newton solve.
-
-    The inner Hessian is block-diagonal by group level. Giving the ``r``-th
-    parameter of every block to probe direction ``r`` recovers all blocks from as
-    many Hessian-vector products as the largest block, which is cheaper than a dense
-    Hessian. ``system`` returns the Hessian as ``(index, matrices)`` pairs, one per
-    block size.
-
-    Blocks come from the support of the dense Hessian at a calibration point. The
-    dense Hessian (a single block) is used instead when a block exceeds
-    ``MAX_BLOCK_SIZE`` (e.g. crossed effects), there are too few inner parameters, or
-    the recovered blocks do not match the dense Hessian at validation points.
-    """
-
-    MIN_INNER_FOR_PROBE = 32
-    MAX_BLOCK_SIZE = 4
-
-    def __init__(self, base, inner_idx, start, calibration_row, extra_row=None, seed=1234):
-        self._base = base
-        self._inner_idx = np.asarray(inner_idx, dtype=int)
-        self._usable = False
-        self._directions = None
-        self._groups = None
-        if not base.has_probe or self._inner_idx.size <= self.MIN_INNER_FOR_PROBE:
-            return
-        try:
-            inner_idx = self._inner_idx
-            dim = np.size(start)
-            calibration_rows = (calibration_row,)
-            extra_rows = (extra_row,) if extra_row is not None else None
-            calibration_hess = base.dense(start, calibration_rows)[2][np.ix_(inner_idx, inner_idx)]
-            blocks = _blocks_from_support(calibration_hess)
-            max_size = max(len(block) for block in blocks)
-            if max_size > self.MAX_BLOCK_SIZE:
-                return
-            self._directions = np.zeros((dim, max_size))
-            for block in blocks:
-                self._directions[inner_idx[block], np.arange(len(block))] = 1.0
-            by_size = {}
-            for block in blocks:
-                by_size.setdefault(len(block), []).append(block)
-            self._groups = [np.array(group) for group in by_size.values()]
-            rng = np.random.default_rng(seed)
-            checks = [(start, calibration_rows)]
-            if extra_rows is not None:
-                checks.append((start, extra_rows))
-            checks.append((start + 0.05 * rng.normal(size=dim), calibration_rows))
-            for params, rows in checks:
-                recovered = _blocks_to_dense(self._probed(params, rows)[2], inner_idx.size)
-                exact = base.dense(params, rows)[2][np.ix_(inner_idx, inner_idx)]
-                scale = max(float(np.abs(exact).max()), 1e-300)
-                if float(np.abs(recovered - exact).max()) / scale > 1e-6:
-                    return
-            self._usable = True
-        except (
-            ParameterValueError,
-            np.linalg.LinAlgError,
-            ValueError,
-            TypeError,
-            NotImplementedError,
-        ):
-            self._usable = False
-
-    @property
-    def usable(self):
-        """True when probe-based recovery passed validation."""
-        return self._usable
-
-    def _probed(self, params, pred):
-        value, grad, columns = self._base.probe(params, pred, self._directions)
-        columns = columns[self._inner_idx]
-        # element r of each block sits in column r, so block[a, c] = columns[idx[a], c]
-        blocks = [(idx, columns[idx][:, :, : idx.shape[1]]) for idx in self._groups]
-        return value, grad, blocks
-
-    def system(self, params, pred):
-        """Value, inner gradient and symmetrized inner Hessian blocks at ``params``."""
-        inner_idx = self._inner_idx
-        n_inner = inner_idx.size
-        try:
-            if self._usable:
-                value, grad, blocks = self._probed(params, pred)
-            else:
-                value, grad, hess = self._base.dense(params, pred)
-                blocks = [(np.arange(n_inner)[None], hess[np.ix_(inner_idx, inner_idx)][None])]
-        except ParameterValueError:
-            # Handle floating-point edge cases underflow/overflow for extreme values on
-            # the transformed unbounded scale.
-            identity = [(np.arange(n_inner)[:, None], np.ones((n_inner, 1, 1)))]
-            return np.inf, np.zeros(n_inner), identity
-        blocks = [(idx, 0.5 * (mats + mats.transpose(0, 2, 1))) for idx, mats in blocks]
-        return float(value), grad[inner_idx], blocks
-
-
-def compile_marginal_mllk(model, initial_point, term_partition, switches):
-    """
-    Compile the projection objective for a model with group-specific terms.
-
-    The objective is the negative of ``log p(pseudo | theta) + sum_g log p(coef_g |
-    sigma_g)``. Group-effect priors are gated by the term switches, so switched-off
-    terms contribute nothing. Returns a ``MarginalObjective``.
+    ``-(log p(y | theta) + w * sum_g log p(coef_g | sigma_g))``, with each group prior
+    gated by its term switch; ``w`` lets the rows of a draw count the prior once.
 
     Parameters
     ----------
@@ -304,8 +143,14 @@ def compile_marginal_mllk(model, initial_point, term_partition, switches):
 
     Returns
     -------
-    MarginalObjective
-        An object representing the marginal objective with dense and probe variants.
+    cost : TensorVariable
+        The scalar projection cost.
+    raveled_inp : TensorVariable
+        The raveled parameter vector the cost depends on.
+    y_value : TensorVariable
+        The pseudo-observation input.
+    prior_weight : TensorVariable
+        The scalar weight of the group-effect prior; unused without group-effect priors.
     """
     obs_rvs = model.observed_RVs[0]
     new_y_value = obs_rvs.type()
@@ -336,37 +181,519 @@ def compile_marginal_mllk(model, initial_point, term_partition, switches):
         joined, raveled_inp = join_nonshared_inputs(
             point=initial_point, outputs=outputs, inputs=model.value_vars
         )
-
-        # the prior weight lets a pair of pseudo-observation rows count the prior once
-        prior_weight = pytensor.tensor.scalar(dtype="float64")
-        cost = -joined[0]
-        if prior_lp is not None:
-            cost = cost - prior_weight * joined[1]
-        grad = pytensor.grad(cost, raveled_inp, disconnected_inputs="ignore")
-        inputs = [raveled_inp, new_y_value, prior_weight]
-        dense = _LazyFunction(inputs, [cost, grad, pytensor.gradient.hessian(cost, raveled_inp)])
-
-        def make_probe(n_directions):
-            directions = [pytensor.tensor.vector() for _ in range(n_directions)]
-            columns = []
-            for direction in directions:
-                column = pytensor.gradient.pushforward(
-                    grad, raveled_inp, tangents=direction, disconnected_outputs="ignore"
-                )
-                if isinstance(column, (list, tuple)):
-                    column = column[0]
-                columns.append(column)
-            return _LazyFunction(
-                [*inputs, *directions], [cost, grad, pytensor.tensor.stack(columns, axis=1)]
-            )
-
     finally:
         if original_value is None:
             del model.rvs_to_values[obs_rvs]
         else:
             model.rvs_to_values[obs_rvs] = original_value
 
-    return MarginalObjective(dense, make_probe if prior_lp is not None else None)
+    prior_weight = pt.scalar("prior_weight", dtype="float64")
+    cost = -joined[0]
+    if prior_lp is not None:
+        cost = cost - prior_weight * joined[1]
+    return cost, raveled_inp, new_y_value, prior_weight
+
+
+class BatchedMarginalObjective:
+    """Marginal projection cost and its derivatives, vectorized over draws.
+
+    The cost of a draw is the negative log-likelihood of its pseudo-observations plus the
+    group-effect prior of the active terms, counted once per draw. Derivatives are taken on
+    the vectorized cost; vectorizing the derivative graphs is much slower to build.
+
+    Parameters
+    ----------
+    model : pymc.Model
+        The switched reference model.
+    initial_point : dict
+        The model's initial point.
+    term_partition : dict
+        Term names to ``(coefficient_vars, sigma_vars)``, from ``get_term_partition``.
+    switches : dict
+        Term names to their shared switch variables.
+    """
+
+    def __init__(self, model, initial_point, term_partition, switches):
+        cost, x, y_value, prior_weight = _marginal_cost_graph(
+            model, initial_point, term_partition, switches
+        )
+        self.obs_dtype = y_value.type.dtype
+        batch_x = pt.matrix("batch_params", dtype=x.type.dtype)
+        batch_y = pt.tensor(dtype=self.obs_dtype, shape=(None, *y_value.type.shape))
+        batch_w = pt.vector("batch_prior_weight", dtype="float64")
+        batch_t = pt.matrix("batch_tangent", dtype=x.type.dtype)
+        batch_c = pt.matrix("batch_contraction", dtype=x.type.dtype)
+        batch_cost = _simplify(
+            vectorize_graph(cost, {x: batch_x, y_value: batch_y, prior_weight: batch_w})
+        )
+        batch_grad = pytensor.grad(batch_cost.sum(), batch_x, disconnected_inputs="ignore")
+        batch_hv = pytensor.gradient.pushforward(
+            batch_grad, batch_x, tangents=batch_t, disconnected_outputs="ignore"
+        )
+        if isinstance(batch_hv, (list, tuple)):
+            batch_hv = batch_hv[0]
+        batch_third = pytensor.grad(
+            (batch_c * batch_hv).sum(), batch_x, disconnected_inputs="ignore"
+        )
+        inputs = [batch_x, batch_y, batch_w, batch_t]
+        self._system = _compile(inputs, [batch_cost, batch_grad, batch_hv])
+        self._third = _compile([*inputs, batch_c], batch_third)
+
+    def _batched(self, function_, params, rows, tangents, contraction=None):
+        """Evaluate a compiled function with per-draw tangents.
+
+        Parameters
+        ----------
+        function_ : callable
+            The compiled batched function.
+        params : array_like
+            Parameters with shape ``(S, d)``.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+        tangents : array_like
+            Tangent directions with shape ``(S, R, d)``.
+        contraction : array_like, optional
+            Contraction weights with shape ``(S, R, d)``, for the third-derivative function.
+
+        Returns
+        -------
+        list of array_like
+            The outputs of ``function_``, each reshaped to ``(R, n_rows, S, ...)``.
+        """
+        n_dirs, n_rows, num_draws = tangents.shape[1], len(rows), len(params)
+        dim = params.shape[1]
+
+        def per_row(per_draw):
+            # always a fresh C-contiguous, writeable array: numba compiles one kernel per
+            # array layout, and the derivative kernels are expensive to compile
+            return np.array(
+                np.broadcast_to(
+                    per_draw.transpose(1, 0, 2)[:, None], (n_dirs, n_rows, num_draws, dim)
+                ).reshape(-1, dim),
+                dtype=float,
+                order="C",
+            )
+
+        stacked = np.array(np.tile(params, (n_dirs * n_rows, 1)), dtype=float, order="C")
+        stacked_rows = np.array(
+            np.tile(np.concatenate(rows), (n_dirs,) + (1,) * (rows[0].ndim - 1)),
+            dtype=self.obs_dtype,
+            order="C",
+        )
+        prior_weight = np.zeros((n_dirs, n_rows, num_draws))
+        prior_weight[:, 0] = 1.0
+        args = [stacked, stacked_rows, prior_weight.ravel(), per_row(tangents)]
+        if contraction is not None:
+            args.append(per_row(contraction))
+        outs = function_(*args)
+        outs = outs if isinstance(outs, (list, tuple)) else [outs]
+        return [out.reshape(n_dirs, n_rows, num_draws, *out.shape[1:]) for out in outs]
+
+    def _chunked(self, method, params, rows, *per_draw):
+        """Apply a method over chunks of draws that respect ``MAX_ELEMENTS``.
+
+        Parameters
+        ----------
+        method : callable
+            Takes ``params``, ``rows`` and the per-draw arrays of a chunk.
+        params : array_like
+            Parameters with shape ``(S, d)``.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+        *per_draw : array_like
+            Further arrays with a leading draw dimension.
+
+        Returns
+        -------
+        array_like or tuple of array_like
+            The outputs of ``method``, concatenated over chunks.
+        """
+        n_dirs = per_draw[0].shape[1] if per_draw[0].ndim == 3 else 1
+        width = max(int(np.prod(rows[0].shape[1:])), params.shape[1])
+        chunk = max(1, MAX_ELEMENTS // (n_dirs * len(rows) * width))
+        outs = [
+            method(
+                params[begin : begin + chunk],
+                tuple(row[begin : begin + chunk] for row in rows),
+                *(arr[begin : begin + chunk] for arr in per_draw),
+            )
+            for begin in range(0, len(params), chunk)
+        ]
+        if isinstance(outs[0], tuple):
+            return tuple(np.concatenate([out[k] for out in outs]) for k in range(len(outs[0])))
+        return np.concatenate(outs)
+
+    def system(self, params, rows, directions):
+        """Values, gradients and Hessian-direction products for every draw.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters with shape ``(S, d)``.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+        directions : array_like
+            Probe directions with shape ``(R, d)``, shared by all draws.
+
+        Returns
+        -------
+        value : array_like
+            Cost values with shape ``(S,)``; ``inf`` where not finite.
+        grad : array_like
+            Gradients with shape ``(S, d)``.
+        columns : array_like
+            Hessian-direction products ``H @ directions.T`` with shape ``(S, R, d)``.
+        """
+        tangents = np.broadcast_to(directions, (len(params), *directions.shape))
+        return self._chunked(self._system_chunk, params, rows, tangents)
+
+    def _system_chunk(self, params, rows, tangents):
+        """``system`` for one chunk of draws, with per-draw tangents."""
+        num_draws = len(params)
+        try:
+            value, grad, columns = self._batched(self._system, params, rows, tangents)
+        except ParameterValueError:
+            return (
+                np.full(num_draws, np.inf),
+                np.zeros_like(params),
+                np.zeros((num_draws, tangents.shape[1], params.shape[1])),
+            )
+        value = value[0].sum(axis=0)
+        grad = grad[0].sum(axis=0)
+        columns = columns.sum(axis=1).transpose(1, 0, 2)
+        return np.where(np.isnan(value), np.inf, value), grad, columns
+
+    def trace_grad(self, params, rows, directions, weights):
+        """Gradient of ``sum(weights * H(x) @ directions.T)``, with ``weights`` held fixed.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters with shape ``(S, d)``.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+        directions : array_like
+            Probe directions with shape ``(R, d)``, shared by all draws.
+        weights : array_like
+            Contraction weights with shape ``(S, R, d)``.
+
+        Returns
+        -------
+        array_like
+            The gradients, with shape ``(S, d)``.
+        """
+        tangents = np.broadcast_to(directions, (len(params), *directions.shape))
+        return self._chunked(self._trace_chunk, params, rows, tangents, weights)
+
+    def _trace_chunk(self, params, rows, tangents, weights):
+        """``trace_grad`` for one chunk of draws."""
+        (third,) = self._batched(self._third, params, rows, tangents, weights)
+        return third.sum(axis=(0, 1))
+
+    def hvp(self, params, rows, vectors):
+        """Hessian-vector products for per-draw vectors.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters with shape ``(S, d)``.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+        vectors : array_like
+            One vector per draw, with shape ``(S, d)``.
+
+        Returns
+        -------
+        array_like
+            The products ``H @ v``, with shape ``(S, d)``.
+        """
+        return self._chunked(self._hvp_chunk, params, rows, vectors[:, None])
+
+    def _hvp_chunk(self, params, rows, tangents):
+        """``hvp`` for one chunk of draws."""
+        columns = self._batched(self._system, params, rows, tangents)[2]
+        return columns[0].sum(axis=0)
+
+
+class BatchedLaplace:
+    """Laplace-profiled projection objective, vectorized over draws.
+
+        L(theta) = F(theta, b_hat) + 0.5 * logdet H_bb - n_b/2 log(2 pi)
+        dL/dtheta = g_theta + t_theta - H_theta_b u,   u = H_bb^-1 (g_b + t_b)
+
+    ``F`` is the cost of ``BatchedMarginalObjective``, ``b_hat`` the inner optimum and
+    ``t = 0.5 * d/dx tr(H_bb^-1 H_bb(x))`` with ``H_bb^-1`` held fixed. ``H_bb`` is built
+    from Hessian-vector products along ``directions``.
+
+    Parameters
+    ----------
+    objective : BatchedMarginalObjective
+    inner_idx : array of int
+        Flat indices of the inner parameters.
+    groups : list of int arrays
+        Blocks of the inner Hessian grouped by size, each ``(n_blocks, k)`` with
+        positions into ``inner_idx``.
+    directions : array
+        ``(R, d)`` probe directions: the ``r``-th parameter of every block in row ``r``.
+    """
+
+    MAX_BLOCK_SIZE = 4
+
+    def __init__(self, objective, inner_idx, groups, directions, max_iter=50, decrement_tol=1e-8):
+        self._objective = objective
+        self.obs_dtype = objective.obs_dtype
+        self._inner_idx = np.asarray(inner_idx, dtype=int)
+        self._groups = [np.asarray(group, dtype=int) for group in groups]
+        self._directions = np.asarray(directions, dtype=float)
+        self._max_iter = max_iter
+        self._decrement_tol = decrement_tol
+
+    @classmethod
+    def from_structure(cls, objective, inner_idx, start, rows, seed=1234):
+        """Build the objective from the block structure of the inner Hessian.
+
+        Blocks are the connected components of the dense inner Hessian of the first draw;
+        the ``r``-th parameter of every block shares probe direction ``r``.
+
+        Parameters
+        ----------
+        objective : BatchedMarginalObjective
+            The batched marginal objective.
+        inner_idx : array_like
+            Flat indices of the inner parameters.
+        start : array_like
+            The full parameter vector at which the structure is detected.
+        rows : tuple of array_like
+            Pseudo-observations of at least one draw, each with a leading draw dimension.
+        seed : int, optional
+            Seed for the perturbed validation point.
+
+        Returns
+        -------
+        BatchedLaplace
+            The objective. Blocks larger than ``MAX_BLOCK_SIZE`` (e.g. crossed effects) or
+            a failed check at a perturbed point give one dense block.
+        """
+        inner_idx = np.asarray(inner_idx, dtype=int)
+        start = np.asarray(start, dtype=float)
+        dim, n_inner = start.size, inner_idx.size
+        identity = np.zeros((n_inner, dim))
+        identity[np.arange(n_inner), inner_idx] = 1.0
+        first = tuple(row[:1] for row in rows)
+        dense_groups = [np.arange(n_inner)[None]]
+
+        def dense_hessian(params):
+            columns = objective.system(params[None], first, identity)[2][0]
+            return columns[:, inner_idx]
+
+        try:
+            hessian = dense_hessian(start)
+            if not np.all(np.isfinite(hessian)):
+                raise np.linalg.LinAlgError
+            blocks = _blocks_from_support(hessian)
+            max_size = max(len(block) for block in blocks)
+            if max_size <= cls.MAX_BLOCK_SIZE and max_size < n_inner:
+                directions = np.zeros((max_size, dim))
+                for block in blocks:
+                    directions[np.arange(len(block)), inner_idx[block]] = 1.0
+                by_size = {}
+                for block in blocks:
+                    by_size.setdefault(len(block), []).append(block)
+                groups = [np.array(group) for group in by_size.values()]
+                probed = cls(objective, inner_idx, groups, directions)
+                point = start + 0.05 * np.random.default_rng(seed).normal(size=dim)
+                exact = dense_hessian(point)
+                columns = objective.system(point[None], first, directions)[2]
+                recovered = np.zeros_like(exact)
+                for idx, mats in zip(groups, probed._blocks(columns)):  # pylint: disable=W0212
+                    recovered[idx[:, :, None], idx[:, None, :]] = mats[0]
+                scale = max(float(np.abs(exact).max()), 1e-300)
+                if float(np.abs(recovered - exact).max()) / scale <= 1e-6:
+                    return probed
+        except (np.linalg.LinAlgError, ValueError):
+            pass
+        return cls(objective, inner_idx, dense_groups, identity)
+
+    def _blocks(self, columns):
+        """Symmetrized inner Hessian blocks ``(S, n_blocks, k, k)`` for each group."""
+        inner = columns[:, :, self._inner_idx]
+        blocks = []
+        for idx in self._groups:
+            k = idx.shape[1]
+            # element r of a block is probed by direction r: block[a, c] = inner[c, idx[a]]
+            mats = inner[:, :k][:, :, idx].transpose(0, 2, 3, 1)
+            blocks.append(0.5 * (mats + mats.transpose(0, 1, 3, 2)))
+        return blocks
+
+    @staticmethod
+    def _eig(blocks):
+        """Eigen-decomposition ``(evals, evecs)`` of each stack of blocks."""
+        return [np.linalg.eigh(mats) for mats in blocks]
+
+    def _apply_inverse(self, eigs, vec, shift=None):
+        """Apply the inverse of the (shifted) block-diagonal inner Hessian, per draw.
+
+        Parameters
+        ----------
+        eigs : list of (array_like, array_like)
+            Eigenvalues and eigenvectors of each group of blocks, from ``_eig``.
+        vec : array_like
+            Vectors over the inner parameters, with shape ``(S, n_inner)``.
+        shift : array_like, optional
+            Per-draw diagonal shift, with shape ``(S,)``.
+
+        Returns
+        -------
+        array_like
+            ``(H_bb + shift I)^-1 vec``, with shape ``(S, n_inner)``.
+        """
+        out = np.empty_like(vec)
+        for idx, (evals, evecs) in zip(self._groups, eigs):
+            if shift is not None:
+                evals = evals + shift[:, None, None]
+            part = np.einsum("sbji,sbj->sbi", evecs, vec[:, idx]) / evals
+            out[:, idx] = np.einsum("sbij,sbj->sbi", evecs, part)
+        return out
+
+    def _min_max_eig(self, eigs):
+        """Smallest eigenvalue and largest absolute eigenvalue of the inner Hessian, per draw."""
+        lows = np.min([evals.min(axis=(1, 2)) for evals, _ in eigs], axis=0)
+        highs = np.max([np.abs(evals).max(axis=(1, 2)) for evals, _ in eigs], axis=0)
+        return lows, highs
+
+    def _system(self, params, rows):
+        """Values, gradients and Hessian probes along the block directions."""
+        return self._objective.system(params, rows, self._directions)
+
+    def _solve_inner(self, params, rows):
+        """Damped Newton minimization over the inner parameters, per draw.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters with shape ``(S, d)``; the inner block is the warm start.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+
+        Returns
+        -------
+        params : array_like
+            The parameters with the inner block at its conditional optimum.
+        values : array_like
+            The marginal cost at the optimum, with shape ``(S,)``.
+        grads : array_like
+            The gradients at the optimum, with shape ``(S, d)``.
+        columns : array_like
+            The Hessian probes at the optimum, with shape ``(S, R, d)``.
+        """
+        inner = self._inner_idx
+        params = params.copy()
+        values, grads, columns = self._system(params, rows)
+        running = np.isfinite(values)
+        for _ in range(self._max_iter):
+            idx = np.flatnonzero(running)
+            if idx.size == 0:
+                break
+            eigs = self._eig(self._blocks(columns[idx]))
+            lows, highs = self._min_max_eig(eigs)
+            shift = np.where(lows > 0, 0.0, -lows + np.maximum(1e-3 * highs, 1e-8))
+            grad = grads[idx][:, inner]
+            step = -self._apply_inverse(eigs, grad, shift)
+            slope = np.einsum("si,si->s", grad, step)
+            converged = (shift == 0) & (-0.5 * slope < self._decrement_tol)
+            running[idx[converged]] = False
+            keep = ~converged & (slope < 0)
+            running[idx[~converged & ~(slope < 0)]] = False
+            idx, step, slope = idx[keep], step[keep], slope[keep]
+
+            alpha = np.ones(idx.size)
+            pending = np.ones(idx.size, dtype=bool)
+            sub_rows = tuple(row[idx] for row in rows)
+            while pending.any():
+                where = np.flatnonzero(pending)
+                trial = params[idx[where]].copy()
+                trial[:, inner] += alpha[where, None] * step[where]
+                t_values, t_grads, t_columns = self._system(
+                    trial, tuple(row[where] for row in sub_rows)
+                )
+                accept = np.isfinite(t_values) & (
+                    t_values <= values[idx[where]] + 1e-4 * alpha[where] * slope[where]
+                )
+                target = idx[where[accept]]
+                params[target] = trial[accept]
+                values[target] = t_values[accept]
+                grads[target] = t_grads[accept]
+                columns[target] = t_columns[accept]
+                pending[where[accept]] = False
+                alpha[pending] *= 0.5
+                stalled = pending & (alpha < 1e-10)
+                running[idx[stalled]] = False
+                pending &= ~stalled
+        return params, values, grads, columns
+
+    def _half_logdet(self, eigs):
+        """``0.5 * logdet`` of the inner Hessian per draw, ``inf`` where not positive definite."""
+        lows, _ = self._min_max_eig(eigs)
+        logdet = np.sum([np.log(np.abs(evals)).sum(axis=(1, 2)) for evals, _ in eigs], axis=0)
+        return np.where(lows > 0, 0.5 * logdet, np.inf)
+
+    def value_grad(self, params, rows):
+        """Laplace values and their exact gradients for every draw.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters with shape ``(S, d)``; the inner block is the warm start of the inner
+            solve.
+        rows : tuple of array_like
+            Pseudo-observations, each with a leading draw dimension of size ``S``.
+
+        Returns
+        -------
+        laplace : array_like
+            Laplace-corrected objective values with shape ``(S,)``; ``inf`` where the inner
+            Hessian is not positive definite or the gradient is not finite.
+        grad : array_like
+            Gradients with shape ``(S, d)``; the inner entries are zero.
+        params : array_like
+            The parameters with the inner block at its conditional optimum.
+        """
+        inner = self._inner_idx
+        params, values, grads, columns = self._solve_inner(params, rows)
+        eigs = self._eig(self._blocks(columns))
+        half_logdet = self._half_logdet(eigs)
+        laplace = values + half_logdet - 0.5 * inner.size * np.log(2.0 * np.pi)
+        ok = np.isfinite(laplace)
+        laplace = np.where(ok, laplace, np.inf)
+        out_grad = np.zeros_like(grads)
+        sel = np.flatnonzero(ok)
+        if sel.size == 0:
+            return laplace, out_grad, params
+
+        sub_rows = tuple(row[sel] for row in rows)
+        sub_eigs = [(evals[sel], evecs[sel]) for evals, evecs in eigs]
+        # weights holding H_bb^-1: weights[r, inner[idx[a]]] = inverse_block[r, a], so
+        # that sum(weights * H @ directions.T) = tr(H_bb^-1 H_bb)
+        weights = np.zeros((sel.size, *self._directions.shape))
+        for idx, (evals, evecs) in zip(self._groups, sub_eigs):
+            inverse = np.einsum("sbik,sbk,sbjk->sbij", evecs, 1.0 / evals, evecs)
+            for r in range(idx.shape[1]):
+                weights[:, r, inner[idx]] = inverse[:, :, r, :]
+        half_trace = 0.5 * self._objective.trace_grad(
+            params[sel], sub_rows, self._directions, weights
+        )
+        sub_grads = grads[sel]
+        tangent = np.zeros_like(sub_grads)
+        tangent[:, inner] = self._apply_inverse(
+            sub_eigs, sub_grads[:, inner] + half_trace[:, inner]
+        )
+        correction = self._objective.hvp(params[sel], sub_rows, tangent)
+        out_grad[sel] = sub_grads + half_trace - correction
+        out_grad[:, inner] = 0.0
+        good = np.isfinite(out_grad).all(axis=1)
+        laplace[~good] = np.inf
+        out_grad[~good] = 0.0
+        return laplace, out_grad, params
 
 
 def turn_off_terms(switches, all_terms, term_names):
