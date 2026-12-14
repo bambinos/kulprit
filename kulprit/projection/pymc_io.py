@@ -12,10 +12,12 @@ from pymc.model.transform.conditioning import remove_value_transforms
 from pymc.util import is_transformed_name, get_untransformed_name
 from pymc.pytensorf import join_nonshared_inputs, compile as compile_pymc_fn
 from pytensor import function, shared
+from pytensor.compile.mode import Mode
 from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.tensor import tensor
 from pytensor.graph import ancestors
 from pytensor.graph.replace import vectorize_graph
+from pytensor.graph.rewriting.db import RewriteDatabaseQuery
 from pytensor.graph.rewriting.utils import rewrite_graph
 
 
@@ -57,6 +59,8 @@ class BatchedObjective:
         )
         batch_grad = pytensor.grad(batch_cost.sum(), batch_params)
         self._function = _compile([batch_params, batch_rows], [batch_cost, batch_grad])
+        self._graph = (batch_params, batch_rows, batch_grad)
+        self._hessian = None
 
     def _evaluate(self, params, rows):
         """Evaluate the compiled function, isolating draws that raise a parameter check."""
@@ -96,6 +100,42 @@ class BatchedObjective:
         grad = grad.reshape(n_rows, num_draws, -1).sum(axis=0)
         value = np.where(np.isnan(value), np.inf, value)
         return value, grad
+
+    def hessian(self, params, rows, idx):
+        """Hessian over the parameters ``idx`` for every draw, with shape ``(S, m, m)``."""
+        if self._hessian is None:
+            self._hessian = self._compile_hessian()
+        num_draws, dim = params.shape
+        params = np.array(params, dtype=float, order="C")
+        hessian = np.zeros((len(idx), num_draws, len(idx)))
+        chunk = max(1, MAX_ELEMENTS // max(rows[0].size, 1))
+        for start in range(0, len(idx), chunk):
+            sel = idx[start : start + chunk]
+            tangents = np.zeros((len(sel), num_draws, dim))
+            tangents[np.arange(len(sel)), :, sel] = 1.0
+            for row in rows:
+                row = np.array(row, dtype=self.obs_dtype, order="C")
+                hessian[start : start + chunk] += self._hessian(params, row, tangents)[:, :, idx]
+        return hessian.transpose(1, 0, 2)
+
+    def _compile_hessian(self):
+        """Compile Hessian-vector products, vectorized over tangents as well as draws.
+
+        The terms that do not depend on the tangents are evaluated once per draw. There are
+        few calls, so this skips the costly rewrites and compilation.
+        """
+        batch_params, batch_rows, batch_grad = self._graph
+        tangent = pt.matrix("tangent", dtype="float64")
+        tangents = pt.tensor3("tangents", dtype="float64")
+        product = pytensor.grad(
+            (batch_grad * tangent).sum(), batch_params, disconnected_inputs="ignore"
+        )
+        return function(
+            [batch_params, batch_rows, tangents],
+            vectorize_graph(product, {tangent: tangents}),
+            mode=Mode("py", RewriteDatabaseQuery(include=["merge"])),
+            on_unused_input="ignore",
+        )
 
 
 # batched calls are split over draws so that no input array exceeds this many entries

@@ -12,7 +12,7 @@ from kulprit.projection.pymc_io import (
     get_model_information,
     get_term_variables,
 )
-from kulprit.projection.solver import solve
+from kulprit.projection.solver import _solve_batched, solve
 from tests import KulpritTest
 
 
@@ -164,3 +164,20 @@ def test_batched_solve_restarts_and_drops_failed_draws():
         )
     np.testing.assert_allclose(np.ravel(idata.posterior["x"].values), [10.0, 0.0, 0.5], atol=1e-4)
     assert np.isfinite(loss)
+
+
+def test_batched_solve_separable_seed():
+    """A separable first draw does not spoil the projection of the others."""
+    rng = np.random.default_rng(0)
+    x = np.column_stack([rng.normal(size=100), rng.uniform(size=(100, 4)) < 0.05])
+    with pm.Model() as model:
+        beta = pm.Normal("beta", 0, 10, shape=5)
+        pm.Bernoulli("y", logit_p=x @ beta, observed=np.zeros(100, dtype=int))
+    objective = BatchedObjective(model, model.initial_point())
+    separable = (x[:, 0] > 0).astype(int)
+    others = [rng.binomial(1, 0.5, size=100) for _ in range(5)]
+    guess, idx = np.zeros(5), np.arange(5)
+    _, values = _solve_batched(objective, [separable, *others], guess, idx, 1)
+    for value, other in zip(values[1:], others):
+        _, expected = _solve_batched(objective, [other], guess, idx, 1)
+        assert value == pytest.approx(expected[0], abs=1e-2)

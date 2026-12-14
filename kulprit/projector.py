@@ -27,7 +27,7 @@ from kulprit.projection.search_strategies import (
     _missing_fixed_effect_for_group_term,
     _get_fixed_part,
 )
-from kulprit.projection.solver import solve
+from kulprit.projection.solver import solve, stack_rows
 from kulprit.projection.laplace import LaplaceObjective, GroupEffectsObjective
 
 
@@ -115,6 +115,7 @@ class ProjectionPredictive:
         self._group_effects_objective = None
         self._laplace_cache = {}
         self._marginal_start = None
+        self._scale = None
 
         # get information from ArviZ's InferenceData object
         idata = check_idata(idata, model, self._rng)
@@ -220,6 +221,9 @@ class ProjectionPredictive:
             self.num_clusters,
             self._rng,
         )
+
+        if self._scale is None:
+            self._scale = self._parameter_scale()
 
         _check_interactions(self._ref_terms, method, require_lower_terms)
 
@@ -382,6 +386,32 @@ class ProjectionPredictive:
             size += n_elem
         return start
 
+    def _parameter_scale(self):
+        """Change of each parameter that moves the linear predictor by about one unit.
+
+        It follows from the curvature of the objective at the starting point. Group effects
+        keep a scale of one, as they are not part of the outer optimization.
+        """
+        turn_off_terms(self._switches, self._ref_terms, self._ref_terms)
+        if self._marginal_start is None:
+            self._marginal_start = self._build_marginal_start()
+        group_vars = set()
+        for term, (coefficient_vars, _) in self._term_partition.items():
+            if "|" in term:
+                group_vars.update(coefficient_vars)
+        idx = np.where(~np.isin(self._flat_keys, list(group_vars)))[0]
+        for sample in self._ppc:
+            rows = stack_rows(self._neg_log_likelihood, [sample])
+            hessian = self._neg_log_likelihood.hessian(self._marginal_start[None], rows, idx)
+            curvature = np.diagonal(hessian[0]) / (len(rows) * rows[0].shape[1])
+            # a sample at the boundary of the support has no finite likelihood
+            if np.isfinite(curvature).all():
+                break
+        valid = np.isfinite(curvature) & (curvature > 0)
+        scale = np.ones(self._initial_guess.size)
+        scale[idx[valid]] = 1 / np.sqrt(curvature[valid])
+        return scale
+
     def _laplace(self, inner_idx, initial_guess, samples):
         """Laplace objective for a set of inner parameters, cached per set.
 
@@ -485,6 +515,7 @@ class ProjectionPredictive:
             weights,
             self.tolerance,
             active_idx=active_idx,
+            scale=self._scale,
         )
 
         # Add observed data and log-likelihood to the projected InferenceData object
