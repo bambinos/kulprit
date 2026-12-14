@@ -36,6 +36,19 @@ def _evaluate(objective, params, rows):
     return out[0], out[1], params
 
 
+class _ScaledObjective:
+    """An objective over ``params / scale``, so that the optimizer sees comparable units."""
+
+    def __init__(self, objective, scale):
+        self.obs_dtype = objective.obs_dtype
+        self._objective = objective
+        self._scale = scale
+
+    def value_grad(self, params, rows):
+        value, grad, params = _evaluate(self._objective, params * self._scale, rows)
+        return value, grad * self._scale, params / self._scale
+
+
 def _seed_draw(objective, start, rows, active_idx, gtol):
     """Solve one draw with BFGS; its optimum and curvature seed the other draws.
 
@@ -76,17 +89,23 @@ def _seed_draw(objective, start, rows, active_idx, gtol):
     full[active_idx] = opt.x
     _, _, updated = _evaluate(objective, full[None], rows)
     full = updated[0]
+    eye = np.eye(active_idx.size)
     hess_inv = np.asarray(opt.hess_inv)
-    if not (np.all(np.isfinite(hess_inv)) and np.all(np.linalg.eigvalsh(hess_inv) > 0)):
-        hess_inv = np.eye(active_idx.size)
-    return full, hess_inv
+    if not np.all(np.isfinite(hess_inv)):
+        return full, eye
+    eigvals, eigvecs = np.linalg.eigh(hess_inv)
+    if eigvals[0] <= 0:
+        return full, eye
+    # a separable draw has nearly flat directions that would dominate the steps of the others
+    return full, (eigvecs * np.minimum(eigvals, 1.0)) @ eigvecs.T
 
 
 def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, max_iter=200):
     """Per-draw BFGS, vectorized over draws.
 
     A draw stops when its decrement ``g' H g / 2`` falls below ``decrement_tol`` or its
-    line search stalls.
+    line search stalls along the gradient. If it stalls along another direction, the
+    inverse-Hessian approximation is reset.
 
     Parameters
     ----------
@@ -120,6 +139,7 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
     hess_inv = np.broadcast_to(hess_inv, (num_draws, n_active, n_active)).copy()
     running = np.isfinite(values)
     eye = np.eye(n_active)
+    was_reset = np.zeros(num_draws, dtype=bool)
 
     for _ in range(max_iter):
         idx = np.flatnonzero(running)
@@ -132,6 +152,7 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
         reset = ~(slope < 0)
         if reset.any():
             hess_inv[idx[reset]] = eye
+            was_reset[idx[reset]] = True
             step[reset] = -grad[reset]
             slope[reset] = -np.einsum("si,si->s", grad[reset], grad[reset])
         converged = -0.5 * slope < decrement_tol
@@ -164,7 +185,9 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
             pending[accepted] = False
             alpha[pending] *= 0.5
             stalled = pending & (alpha < 1e-10)
-            running[idx[stalled]] = False
+            running[idx[stalled & was_reset[idx]]] = False
+            hess_inv[idx[stalled]] = eye
+            was_reset[idx[stalled]] = True
             pending &= ~stalled
 
         moved = np.isfinite(new_values)
@@ -185,14 +208,40 @@ def _batched_bfgs(objective, starts, rows, active_idx, hess_inv, decrement_tol, 
         params[idx] = new_params
         values[idx] = new_values
         grads[idx] = new_grads
+        was_reset[idx] = False
 
     return params, values
 
 
-def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
+def stack_rows(objective, preds):
+    """Stack the posterior predictive draws into arrays with a leading draw dimension.
+
+    Parameters
+    ----------
+    objective : BatchedObjective or LaplaceObjective
+        The batched objective, which sets the dtype.
+    preds : list
+        The draws, one array or tuple of arrays per draw.
+
+    Returns
+    -------
+    tuple of array_like
+        One array per element of a draw.
+    """
+    arity = len(preds[0]) if isinstance(preds[0], tuple) else 1
+    return tuple(
+        np.stack([pred[k] if isinstance(pred, tuple) else pred for pred in preds]).astype(
+            objective.obs_dtype, copy=False
+        )
+        for k in range(arity)
+    )
+
+
+def _solve_batched(objective, preds, initial_guess, active_idx, tolerance, scale=1.0):
     """Project every draw with batched BFGS, seeded by draw 0.
 
-    Draws not finite at the seed are restarted from ``initial_guess``.
+    Each draw starts from the solution of draw 0 or from ``initial_guess``, whichever is
+    better: that solution can be a bad start if draw 0 is separable.
 
     Parameters
     ----------
@@ -206,6 +255,8 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
         Indices of the parameters to optimize.
     tolerance : float
         The tolerance for the optimization procedure.
+    scale : array_like, optional
+        Typical size of every parameter; the optimization is over ``params / scale``.
 
     Returns
     -------
@@ -214,13 +265,9 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
     values : array_like
         The objective values, with shape ``(S,)``; ``inf`` for failed draws.
     """
-    arity = len(preds[0]) if isinstance(preds[0], tuple) else 1
-    rows = tuple(
-        np.stack([pred[k] if isinstance(pred, tuple) else pred for pred in preds]).astype(
-            objective.obs_dtype, copy=False
-        )
-        for k in range(arity)
-    )
+    objective = _ScaledObjective(objective, scale)
+    initial_guess = np.asarray(initial_guess, dtype=float) / scale
+    rows = stack_rows(objective, preds)
     num_draws = rows[0].shape[0]
     row_size = sum(int(np.prod(row.shape[1:])) for row in rows)
     chunk = max(1, MAX_ELEMENTS // max(row_size, 1))
@@ -228,7 +275,7 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
 
     start, hess_inv = _seed_draw(
         objective,
-        np.asarray(initial_guess, dtype=float),
+        initial_guess,
         tuple(row[:1] for row in rows),
         active_idx,
         gtol=1e-6 * tolerance,
@@ -237,10 +284,17 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
     values = np.empty(num_draws)
     for begin in range(0, num_draws, chunk):
         end = min(begin + chunk, num_draws)
+        sub_rows = tuple(row[begin:end] for row in rows)
+        starts = np.tile(start, (end - begin, 1))
+        guesses = np.tile(initial_guess, (end - begin, 1))
+        worse = _evaluate(objective, starts, sub_rows)[0] > (
+            _evaluate(objective, guesses, sub_rows)[0]
+        )
+        starts[worse] = guesses[worse]
         params[begin:end], values[begin:end] = _batched_bfgs(
             objective,
-            np.tile(start, (end - begin, 1)),
-            tuple(row[begin:end] for row in rows),
+            starts,
+            sub_rows,
             active_idx,
             hess_inv,
             decrement_tol,
@@ -252,7 +306,7 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
         idx = failed[begin : begin + chunk]
         params[idx], values[idx] = _batched_bfgs(
             objective,
-            np.tile(np.asarray(initial_guess, dtype=float), (idx.size, 1)),
+            np.tile(initial_guess, (idx.size, 1)),
             tuple(row[idx] for row in rows),
             active_idx,
             hess_inv,
@@ -265,10 +319,19 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance):
             "not finite at the starting points. They are excluded from the projected "
             "posterior and from the loss."
         )
-    return params, values
+    return params * scale, values
 
 
-def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_idx=None):
+def solve(
+    objective,
+    preds,
+    initial_guess,
+    var_info,
+    weights,
+    tolerance,
+    active_idx=None,
+    scale=1.0,
+):
     """Project the reference posterior predictive draws onto a submodel.
 
     Draws whose projection fails are dropped, with a warning.
@@ -294,6 +357,9 @@ def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_
         Flat indices of the parameters to optimize; the others keep their initial values
         (inner parameters of ``LaplaceObjective`` are updated by the objective itself). If
         ``None``, all parameters are optimized.
+    scale : array_like, optional
+        Typical size of every parameter, with shape ``(d,)``. Without it, predictors with very
+        different units can stop the optimization far from the optimum.
 
     Returns
     -------
@@ -314,7 +380,7 @@ def solve(objective, preds, initial_guess, var_info, weights, tolerance, active_
         )
 
     posterior_array, objectives = _solve_batched(
-        objective, preds, initial_guess, active_idx, tolerance
+        objective, preds, initial_guess, active_idx, tolerance, scale
     )
     # drop the draws whose projection failed (``_solve_batched`` warns about them)
     keep = np.isfinite(objectives)

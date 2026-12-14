@@ -265,3 +265,31 @@ def test_solve_raises_when_active_idx_empty():
             tolerance=1,
             active_idx=np.array([], dtype=int),
         )
+
+
+@pytest.mark.parametrize("family", ["gaussian", "poisson"])
+def test_predictor_units(family):
+    """The projection does not depend on the units of the predictors."""
+    rng = np.random.default_rng(0)
+    names = ["a", "b", "c", "d"]
+    units = np.array([1e-4, 1e-2, 1e2, 1e4])
+    data = pd.DataFrame(rng.normal(size=(200, 4)), columns=names)
+    eta = data @ np.array([0.5, -0.4, 0.3, 0.2])
+    data["y"] = rng.poisson(np.exp(eta)) if family == "poisson" else eta + rng.normal(size=200)
+    model = bmb.Model("y ~ a + b + c + d", data, family=family)
+    idata = model.fit(draws=100, tune=200, chains=2, random_seed=1, progressbar=False)
+    model.compute_log_likelihood(idata)
+    model.predict(idata, kind="response", inplace=True, random_seed=0)
+
+    losses = []
+    for unit in [np.ones(4), units]:
+        scaled, scaled_idata = data.copy(), idata.copy()
+        scaled[names] = scaled[names] * unit
+        for name, value in zip(names, unit):
+            scaled_idata.posterior[name] = scaled_idata.posterior[name] / value
+        scaled_model = bmb.Model("y ~ a + b + c + d", scaled, family=family)
+        scaled_model.build()
+        ppi = ProjectionPredictive(scaled_model, scaled_idata)
+        ppi.project(early_stop=1)
+        losses.append(ppi._project(names).loss)
+    assert losses[0] == pytest.approx(losses[1], abs=1e-2)

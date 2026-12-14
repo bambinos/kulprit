@@ -270,3 +270,21 @@ def test_laplace_objective_rejects_effects_that_are_not_linear():
     rows = (np.linspace(-1, 1, 6)[None],)
     with pytest.raises(GroupStructureError):
         LaplaceObjective.from_structure(marginal, inner_idx, params + 0.3, rows)
+
+
+def test_hessian():
+    """Hessians match finite differences of the gradient."""
+    model = _hierarchical_model()
+    _, params, _, _ = _group_effects_setup(model, ["1|Group"])
+    rng = np.random.default_rng(5)
+    rows = (rng.normal(size=(2, 6)), rng.normal(size=(2, 6)))
+    params = params + rng.normal(scale=0.3, size=(2, params.size))
+    objective = BatchedObjective(model, model.initial_point())
+    idx = np.arange(params.shape[1])
+    hessian = objective.hessian(params, rows, idx)
+    for k, j in enumerate(idx):
+        step = np.zeros(params.shape[1])
+        step[j] = 1e-5
+        plus = objective.value_grad(params + step, rows)[1]
+        minus = objective.value_grad(params - step, rows)[1]
+        np.testing.assert_allclose(hessian[:, k], (plus - minus)[:, idx] / 2e-5, atol=1e-5)
