@@ -7,14 +7,12 @@ try:
     from sklearn.linear_model import lasso_path
 except ImportError:
     pass
-from kulprit.projection.arviz_io import compute_loo
 
 
-def user_path(_project, user_terms, refmodel=None):
+def user_path(_project, user_terms):
     submodels = []
     for term_names in user_terms:
         submodel = _project(term_names, clusters=False)
-        compute_loo(submodel=submodel, refmodel=refmodel)
         submodels.append(submodel)
     return submodels
 
@@ -47,7 +45,6 @@ def forward_search(_project, ref_terms, max_terms, refmodel, early_stop, requier
     submodel_size = 0
     term_names = []
     submodel = _project(term_names, clusters=False)
-    compute_loo(submodel=submodel, refmodel=refmodel)
     submodels = [submodel]
 
     while submodel_size < max_terms:
@@ -64,9 +61,6 @@ def forward_search(_project, ref_terms, max_terms, refmodel, early_stop, requier
 
         # reproject the best candidate using more samples
         submodel = _project(submodel.term_names, clusters=False)
-
-        # compute loo for the best candidate and update inplace
-        compute_loo(submodel=submodel, refmodel=refmodel)
 
         if _early_stopping(submodel, refmodel.elpd, early_stop):
             submodels.append(submodel)
@@ -122,9 +116,6 @@ def l1_search(_project, model, ref_terms, max_terms, refmodel, early_stop):
     while submodel_size < max_terms + 1:
         term_names = sorted_covs[:submodel_size]
         submodel = _project(term_names, clusters=False)
-
-        # compute loo for the best candidate and update inplace
-        compute_loo(submodel=submodel, refmodel=refmodel)
 
         if _early_stopping(submodel, refmodel.elpd, early_stop):
             submodels.append(submodel)

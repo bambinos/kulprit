@@ -8,9 +8,15 @@ from copy import copy
 import numpy as np
 from pandas import DataFrame
 
+from arviz_stats import loo
 from bambi import formula
 
-from kulprit.projection.arviz_io import check_idata, compute_loo, get_observed_data, get_pps
+from kulprit.projection.arviz_io import (
+    check_idata,
+    compute_loo,
+    get_observed_data,
+    get_pps,
+)
 from kulprit.projection.pymc_io import (
     add_switches,
     BatchedObjective,
@@ -54,6 +60,7 @@ class ProjectionPredictive:
         self.early_stop = None
         self.tolerance = None
         self._pps = None
+        self._pair_log_lik = None
         self._ppc = None
         self._weights = None
         self._list_of_submodels = []
@@ -121,7 +128,7 @@ class ProjectionPredictive:
         idata = check_idata(idata, model, self._rng)
         self._observed_dataset, self._observed_array = get_observed_data(idata, self._response_name)
 
-        elpd_ref = compute_loo(idata=idata)
+        elpd_ref = loo(idata, pointwise=True)
 
         self.reference_model = RefModel(
             model=model,
@@ -214,13 +221,14 @@ class ProjectionPredictive:
         self.num_clusters = num_clusters
         self.early_stop = early_stop
         self.tolerance = tolerance
-        self._pps, self._ppc, self._weights = get_pps(
+        self._pps, self._ppc, self._weights, pair_log_lik = get_pps(
             self.reference_model.idata,
             self._response_name,
             self.num_samples,
             self.num_clusters,
             self._rng,
         )
+        self._pair_log_lik = pair_log_lik
 
         if self._scale is None:
             self._scale = self._parameter_scale()
@@ -245,7 +253,7 @@ class ProjectionPredictive:
                 if not set(term_names).issubset(self._ref_terms):
                     raise ValueError(f"Term {idx} is not a valid term in the reference")
 
-            self._list_of_submodels = user_path(self._project, user_terms, self.reference_model)
+            self._list_of_submodels = user_path(self._project, user_terms)
         else:
             if method not in ["forward", "l1"]:
                 raise ValueError("Please select either forward search or L1 search.")
@@ -507,7 +515,7 @@ class ProjectionPredictive:
             # group effects are profiled out with a Laplace correction (cached per inner set)
             objective = self._laplace(inner_idx, initial_guess, samples)
 
-        new_idata, loss = solve(
+        new_idata, loss, kept = solve(
             objective,
             samples,
             initial_guess,
@@ -580,6 +588,10 @@ class ProjectionPredictive:
             term_names=term_names,
             has_intercept=self._has_intercept,
         )
+        if new_idata is not None:
+            compute_loo(
+                sub_model, self.reference_model, self._response_name, self._pair_log_lik[kept]
+            )
         return sub_model
 
     def compare(self, stats="elpd", min_model_size=0, relative_to="reference", round_to=None):
@@ -741,6 +753,7 @@ class SubModel:
         elpd_i (numpy.ndarray): The log pointwise predictive densities of the submodel
         term_names (list): The names of the terms in the model, including the intercept
         has_intercept (bool): Whether the model has an intercept term
+        pareto_k (xarray.DataArray): Pareto k of the importance weights of each observation
     """
 
     def __init__(
@@ -756,6 +769,7 @@ class SubModel:
         self.elpd_i = elpd_i
         self.term_names = term_names
         self.has_intercept = has_intercept
+        self.pareto_k = None
 
     def __repr__(self) -> str:
         """String representation of the submodel."""

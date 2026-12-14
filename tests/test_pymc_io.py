@@ -98,7 +98,9 @@ def test_batched_solve_reaches_reference_optimum():
     rng = np.random.default_rng(2)
     preds = [(rng.poisson(2, 30), rng.poisson(2, 30)) for _ in range(8)]
     # a tight tolerance: the default stops at an objective gap of about 1e-4 per draw
-    idata, loss = solve(BatchedObjective(model, initial_point), preds, guess, var_info, None, 1e-4)
+    idata, loss, _ = solve(
+        BatchedObjective(model, initial_point), preds, guess, var_info, None, 1e-4
+    )
 
     reference = [
         minimize(_poisson_nll, guess, args=(pred, x_data), jac=True, method="BFGS", tol=1e-10)
@@ -154,7 +156,7 @@ def test_batched_solve_restarts_and_drops_failed_draws():
     # draw 0 (target 10) seeds the shared start at 10, where draws 1 and 2 are not finite
     preds = [np.array([10.0]), np.array([0.0]), np.array([0.5]), np.array([np.nan])]
     with pytest.warns(UserWarning, match="failed for 1 of 4 draws"):
-        idata, loss = solve(
+        idata, loss, kept = solve(
             _QuadraticWithHoles(),
             preds,
             np.array([0.0]),
@@ -163,6 +165,7 @@ def test_batched_solve_restarts_and_drops_failed_draws():
             1,
         )
     np.testing.assert_allclose(np.ravel(idata.posterior["x"].values), [10.0, 0.0, 0.5], atol=1e-4)
+    np.testing.assert_array_equal(kept, [True, True, True, False])
     assert np.isfinite(loss)
 
 
