@@ -367,6 +367,8 @@ def solve(
         The projected posterior, or ``None`` when ``weights`` are given.
     loss : float
         Half the mean objective over draws, or its weighted sum when ``weights`` are given.
+    kept : array_like
+        Boolean mask over draws, ``False`` where the projection failed.
     """
     if active_idx is None:
         active_idx = np.arange(len(initial_guess))
@@ -413,4 +415,4 @@ def solve(
     else:
         new_idata = None
         loss = np.sum(np.array(objectives) * weights)
-    return new_idata, loss
+    return new_idata, loss, keep

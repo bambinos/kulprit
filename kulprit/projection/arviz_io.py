@@ -19,7 +19,20 @@ def get_new_datatree(posterior, observed_data, log_likelihood):
 
 
 def get_pps(idata, response_name, num_samples, num_clusters, rng):
-    """Extract posterior predictive samples from the reference model."""
+    """Extract posterior predictive samples from the reference model.
+
+    Returns
+    -------
+    pps_tuple : list of tuple
+        Pairs of samples, ``(pps[i], pps[i - 1])``, for the projected posterior.
+    ppc : list
+        Samples or cluster representatives for the search.
+    weights : array_like or int
+        Weights of the cluster representatives, or 1 without clusters.
+    pair_log_lik : array_like
+        For each pair, the sum of the reference log-likelihoods of the draws of its two
+        samples, with shape ``(num_samples, *observations)``.
+    """
     if num_clusters is not None:
         if num_clusters <= 0:
             raise ValueError("The number of clusters must be positive.")
@@ -32,17 +45,21 @@ def get_pps(idata, response_name, num_samples, num_clusters, rng):
             num_clusters = num_samples
 
     total_num_samples = idata.posterior.sizes["chain"] * idata.posterior.sizes["draw"]
-    pps = extract(
+    samples = extract(
         idata,
         group="posterior_predictive",
         var_names=[response_name],
         num_samples=total_num_samples,
         random_seed=rng,
-    ).values.T
+    )
+    pps = samples.values.T
+    log_lik = extract(idata, group="log_likelihood", var_names=[response_name])
+    log_lik = log_lik.sel(sample=samples["sample"]).values.T
 
     num_samples = min(num_samples, total_num_samples)
 
     pps_tuple = [(pps[i], pps[i - 1]) for i in range(0, num_samples)]
+    pair_log_lik = np.array([log_lik[i] + log_lik[i - 1] for i in range(0, num_samples)])
 
     if num_clusters is None:
         ppc = pps[:num_samples]
@@ -50,29 +67,39 @@ def get_pps(idata, response_name, num_samples, num_clusters, rng):
     else:
         ppc, weights = _get_clusters(pps, num_clusters)
 
-    return pps_tuple, ppc, weights
+    return pps_tuple, ppc, weights, pair_log_lik
 
 
-def compute_loo(submodel=None, refmodel=None, idata=None):
-    """Compute the PSIS-LOO-CV for a submodel or InferenceData object."""
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore", message="Estimated shape parameter of Pareto distribution"
-        )
-        if submodel is not None:
-            elpd = loo(submodel.idata, pointwise=True)
-            submodel.elpd = elpd.elpd
-            submodel.elpd_se = elpd.se
-            submodel.elpd_i = elpd.elpd_i
+def compute_loo(submodel, refmodel, response_name, pair_log_lik):
+    """Compute the PSIS-LOO-CV of a submodel and store it in the submodel.
 
-            if refmodel is not None:
-                n_obs = len(elpd.elpd_i)
-                submodel.elpd_dse = np.sqrt(n_obs * np.var(elpd.elpd_i - refmodel.elpd_i)).item()
+    The importance ratios come from the reference model: a projected draw is not a posterior
+    draw given the observations, but it is fitted to samples from two reference draws, so
+    its ratio is the product of theirs.
 
-        if idata is not None:
-            return loo(idata, pointwise=True)
-
-    return None
+    Parameters
+    ----------
+    submodel : SubModel
+        The submodel, with the projected posterior and its log-likelihood.
+    refmodel : RefModel
+        The reference model.
+    response_name : str
+        The name of the response.
+    pair_log_lik : array_like
+        For each projected draw, the summed log-likelihood of its two reference draws, with
+        shape ``(draws, *observations)``, from ``get_pps``.
+    """
+    log_lik = submodel.idata.log_likelihood[response_name]
+    log_weights, pareto_k = log_lik.copy(data=pair_log_lik[None]).azstats.psislw(
+        dim=["chain", "draw"]
+    )
+    elpd = loo(submodel.idata, pointwise=True, log_weights=log_weights, pareto_k=pareto_k)
+    submodel.elpd = elpd.elpd
+    submodel.elpd_se = elpd.se
+    submodel.elpd_i = elpd.elpd_i
+    submodel.pareto_k = elpd.pareto_k
+    n_obs = len(elpd.elpd_i)
+    submodel.elpd_dse = np.sqrt(n_obs * np.var(elpd.elpd_i - refmodel.elpd_i)).item()
 
 
 def check_idata(idata, model, rng):
