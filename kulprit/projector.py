@@ -380,16 +380,21 @@ class ProjectionPredictive:
         if not any("|" in term for term in self._ref_terms):
             return start
         post = self.reference_model.idata.posterior
+        means = {
+            name: np.asarray(post[name].values).mean(axis=(0, 1)).reshape((1, 1, *shape))
+            for name, (shape, *_) in self._ref_var_info.items()
+            if name in post
+        }
         size = 0
-        for name, (shape, n_elem, _, inverse) in self._ref_var_info.items():
-            if name in post:
+        for name, (_, n_elem, _, inverse) in self._ref_var_info.items():
+            if name in means:
                 try:
-                    mean = np.asarray(post[name].values).mean(axis=(0, 1)).reshape((1, 1, *shape))
-                    value = mean if inverse is None else inverse(mean)
+                    mean = means[name]
+                    value = mean if inverse is None else inverse(mean, means)
                     value = np.ravel(value)
                     if value.size == n_elem and np.all(np.isfinite(value)):
                         start[size : size + n_elem] = value
-                except (ValueError, FloatingPointError):
+                except (ValueError, FloatingPointError, KeyError):
                     pass
             size += n_elem
         return start

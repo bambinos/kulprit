@@ -16,7 +16,7 @@ from pytensor.compile.mode import Mode
 from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.tensor import tensor
 from pytensor.graph import ancestors
-from pytensor.graph.replace import vectorize_graph
+from pytensor.graph.replace import graph_replace, vectorize_graph
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
 from pytensor.graph.rewriting.utils import rewrite_graph
 
@@ -320,26 +320,17 @@ def get_model_information(model, initial_point):
     ``transformation`` maps the unconstrained scale to the original scale (backward),
     ``inverse`` the reverse (forward). Both are compiled plain callables.
     """
-
+    free_rvs = model.free_RVs
     var_info = {}
     for v_var in model.value_vars:
         name = v_var.name
         if is_transformed_name(name):
             name = get_untransformed_name(name)
-            ndim = initial_point[v_var.name].ndim
-            # PyTensor may interpret names starting with digits or containing '|' as dtype
-            # strings, so sanitize the variable name.
-            safe_name = name.replace("|", "_").replace(":", "_").replace(" ", "_")
             rv = model.values_to_rvs[v_var]
             transform = model.rvs_to_transforms[rv]
-            x_var = tensor(
-                dtype="float64", shape=(None,) * (ndim + 2), name=f"transformed_{safe_name}"
-            )
-            y_var = tensor(dtype="float64", shape=(None,) * (ndim + 2), name=f"inverse_{safe_name}")
-            transformation = function(
-                inputs=[x_var], outputs=transform.backward(x_var, *rv.owner.inputs)
-            )
-            inverse = function(inputs=[y_var], outputs=transform.forward(y_var, *rv.owner.inputs))
+            ndim = initial_point[v_var.name].ndim
+            transformation = _compile_transform(transform.backward, rv, ndim, free_rvs)
+            inverse = _compile_transform(transform.forward, rv, ndim, free_rvs)
         else:
             transformation = None
             inverse = None
@@ -352,3 +343,35 @@ def get_model_information(model, initial_point):
         )
 
     return var_info
+
+
+def _compile_transform(direction, rv, ndim, free_rvs):
+    """Compile one direction of the transform of ``rv``, batched over chains and draws.
+
+    Free RVs among the parameters of ``rv`` become inputs, so that each draw uses its own
+    values of them; left in the graph, they would be compiled as random number generators.
+    """
+    params = rv.owner.inputs
+    in_params = set(ancestors(params))
+    parents = [var for var in free_rvs if var is not rv and var in in_params]
+    batched = tensor(dtype="float64", shape=(None,) * (ndim + 2))
+    if not parents:
+        compiled = function(inputs=[batched], outputs=direction(batched, *params))
+        return lambda value, values=None: compiled(value)
+
+    core = tensor(dtype="float64", shape=(None,) * ndim)
+    stand_ins = {parent: parent.type() for parent in parents}
+    out = direction(core, *graph_replace(params, stand_ins, strict=False))
+    batched_parents = [
+        tensor(dtype=parent.type.dtype, shape=(None, None, *parent.type.shape))
+        for parent in parents
+    ]
+    replace = {core: batched}
+    replace.update(dict(zip(stand_ins.values(), batched_parents)))
+    compiled = function(
+        inputs=[batched, *batched_parents],
+        outputs=vectorize_graph(out, replace),
+        allow_input_downcast=True,
+    )
+    names = [parent.name for parent in parents]
+    return lambda value, values: compiled(value, *(values[name] for name in names))

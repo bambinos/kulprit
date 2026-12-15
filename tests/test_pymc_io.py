@@ -42,6 +42,17 @@ class TestProjector(KulpritTest):
         unconstrained = float(np.ravel(forward(np.array([[target]])))[0])
         assert np.allclose(np.ravel(backward(np.array([[unconstrained]])))[0], target)
 
+    def test_get_model_information_dependent_transform(self):
+        with pm.Model() as model:
+            upper = pm.HalfNormal("upper")
+            pm.Uniform("sigma", lower=0, upper=upper, shape=3)
+        var_info = get_model_information(model, model.initial_point())
+        upper_draws = var_info["upper"][2](np.log([[2.0, 4.0]]))
+        values = {"upper": upper_draws}
+        sigma_draws = var_info["sigma"][2](np.zeros((1, 2, 3)), values)
+        assert np.allclose(sigma_draws, upper_draws[..., None] / 2 * np.ones(3))
+        assert np.allclose(var_info["sigma"][3](sigma_draws, values), 0)
+
     def test_get_term_variables_missing_term(self, pymc_model):
         with pytest.raises(KeyError):
             get_term_variables(pymc_model, ["term_that_does_not_exist"])

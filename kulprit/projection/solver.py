@@ -407,7 +407,7 @@ def solve(
                 1, num_samples, *shape
             )
             if transformation is not None:
-                posterior_dict[key] = transformation(posterior_dict[key])
+                posterior_dict[key] = transformation(posterior_dict[key], posterior_dict)
             size += new_size
 
         new_idata = from_dict({"posterior": posterior_dict})
