@@ -401,6 +401,8 @@ def solve(
     if weights is None:
         posterior_dict = {}
         size = 0
+        # Follow model.value_vars order so each transform can read its parents
+        # from the draws already reconstructed on the original scale.
         for key, values in var_info.items():
             shape, new_size, transformation, _ = values
             posterior_dict[key] = posterior_array[:, size : size + new_size].reshape(

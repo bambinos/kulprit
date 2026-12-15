@@ -14,9 +14,8 @@ from pymc.pytensorf import join_nonshared_inputs, compile as compile_pymc_fn
 from pytensor import function, shared
 from pytensor.compile.mode import Mode
 from pytensor.compile.sharedvalue import SharedVariable
-from pytensor.tensor import tensor
 from pytensor.graph import ancestors
-from pytensor.graph.replace import graph_replace, vectorize_graph
+from pytensor.graph.replace import vectorize_graph
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
 from pytensor.graph.rewriting.utils import rewrite_graph
 
@@ -348,30 +347,34 @@ def get_model_information(model, initial_point):
 def _compile_transform(direction, rv, ndim, free_rvs):
     """Compile one direction of the transform of ``rv``, batched over chains and draws.
 
-    Free RVs among the parameters of ``rv`` become inputs, so that each draw uses its own
-    values of them; left in the graph, they would be compiled as random number generators.
+    Pass the free RVs used by this direction as inputs so each draw uses its own
+    values on the original scale.
     """
-    params = rv.owner.inputs
-    in_params = set(ancestors(params))
-    parents = [var for var in free_rvs if var is not rv and var in in_params]
-    batched = tensor(dtype="float64", shape=(None,) * (ndim + 2))
-    if not parents:
-        compiled = function(inputs=[batched], outputs=direction(batched, *params))
-        return lambda value, values=None: compiled(value)
+    core = pt.tensor(dtype="float64", shape=(None,) * ndim)
+    out = direction(core, *rv.owner.inputs)
 
-    core = tensor(dtype="float64", shape=(None,) * ndim)
-    stand_ins = {parent: parent.type() for parent in parents}
-    out = direction(core, *graph_replace(params, stand_ins, strict=False))
-    batched_parents = [
-        tensor(dtype=parent.type.dtype, shape=(None, None, *parent.type.shape))
-        for parent in parents
-    ]
-    replace = {core: batched}
-    replace.update(dict(zip(stand_ins.values(), batched_parents)))
+    # Blockers are included in the traversal, but it stops there.
+    # Once a free RV's value is supplied, we don't need the parameters of its distribution.
+    used = set(ancestors([out], blockers=free_rvs))
+    parents = [var for var in free_rvs if var in used]
+
+    # Vectorize a single draw so chain and draw stay separate from the RV's own axes.
+    replace = {
+        var: pt.tensor(dtype=var.dtype, shape=(None, None, *var.type.shape))
+        for var in (core, *parents)
+    }
     compiled = function(
-        inputs=[batched, *batched_parents],
+        inputs=list(replace.values()),
         outputs=vectorize_graph(out, replace),
         allow_input_downcast=True,
     )
-    names = [parent.name for parent in parents]
-    return lambda value, values: compiled(value, *(values[name] for name in names))
+    parent_names = [parent.name for parent in parents]
+
+    def transform(value, values=None):
+        if values is None:
+            return compiled(value)
+
+        parent_values = [values[name] for name in parent_names]
+        return compiled(value, *parent_values)
+
+    return transform

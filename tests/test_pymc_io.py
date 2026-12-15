@@ -2,6 +2,8 @@
 import numpy as np
 import pytest
 import pymc as pm
+from pymc.distributions.transforms import Chain, log
+from pymc.logprob.transforms import LocTransform
 from scipy.optimize import minimize
 from scipy.special import gammaln
 
@@ -43,15 +45,138 @@ class TestProjector(KulpritTest):
         assert np.allclose(np.ravel(backward(np.array([[unconstrained]])))[0], target)
 
     def test_get_model_information_dependent_transform(self):
+        """Use each draw's upper bound for all four components of sigma."""
+        # First undo the log transform on upper.
+        # For an upper bound of 2, a value of 0.4 is 20% of the way across the interval.
+
+        # `IntervalTransform.forward` returns log(0.2 / 0.8).
+        # `IntervalTransform.backward` recovers the fraction and multiplies by 2.
+
         with pm.Model() as model:
             upper = pm.HalfNormal("upper")
-            pm.Uniform("sigma", lower=0, upper=upper, shape=3)
+            pm.Uniform("sigma", lower=0, upper=upper, shape=4)
+
+        bounds = np.array([[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]])
+        fractions = np.array([0.2, 0.4, 0.6, 0.8])
+        expected = bounds[..., np.newaxis] * fractions
+        logits = np.broadcast_to(np.log(fractions / (1 - fractions)), expected.shape)
+
         var_info = get_model_information(model, model.initial_point())
-        upper_draws = var_info["upper"][2](np.log([[2.0, 4.0]]))
-        values = {"upper": upper_draws}
-        sigma_draws = var_info["sigma"][2](np.zeros((1, 2, 3)), values)
-        assert np.allclose(sigma_draws, upper_draws[..., None] / 2 * np.ones(3))
-        assert np.allclose(var_info["sigma"][3](sigma_draws, values), 0)
+        values = {"upper": var_info["upper"][2](np.log(bounds))}
+        backward, forward = var_info["sigma"][2:]
+        constrained = backward(logits, values)
+        unconstrained = forward(expected, values)
+
+        np.testing.assert_allclose(constrained, expected)
+        np.testing.assert_allclose(unconstrained, logits)
+
+    def test_log_transform_with_random_scale(self):
+        """Transform sigma without supplying the scale of its prior."""
+        # Changing tau changes the prior, but sigma stays positive for any tau.
+        # `LogTransform.forward` takes log(sigma) and backward undoes it with exp.
+
+        with pm.Model() as model:
+            tau = pm.HalfNormal("tau")
+            pm.HalfNormal("sigma", sigma=tau)
+
+        draws = np.array([[0.5, 2.0]])
+
+        info = get_model_information(model, model.initial_point())
+        backward, forward = info["sigma"][2:]
+        constrained = backward(np.log(draws))
+        unconstrained = forward(draws)
+
+        np.testing.assert_allclose(constrained, draws)
+        np.testing.assert_allclose(unconstrained, np.log(draws))
+
+    def test_nested_interval_transforms(self):
+        """Use only the bounds needed by each interval."""
+        # Once `bound` is known, only the right interval still needs tau.
+        # `IntervalTransform.backward` maps zero to the midpoint of each interval.
+        # At the midpoint the distances to the two bounds are equal.
+        # `IntervalTransform.forward` takes the log of their ratio, so it returns log(1) = 0.
+
+        with pm.Model() as model:
+            tau = pm.HalfNormal("tau")
+            bound = pm.Uniform("bound", 0, tau)
+            pm.Uniform("left", 0, bound)
+            pm.Uniform("right", bound, tau)
+
+        bounds = np.array([[1.0, 3.0]])
+        scales = np.array([[5.0, 11.0]])
+        zeros = np.zeros_like(bounds)
+
+        info = get_model_information(model, model.initial_point())
+        left_backward, left_forward = info["left"][2:]
+        right_backward, right_forward = info["right"][2:]
+
+        left = left_backward(zeros, {"bound": bounds})
+        left_logits = left_forward(bounds / 2, {"bound": bounds})
+        values = {"bound": bounds, "tau": scales}
+        right = right_backward(zeros, values)
+        right_logits = right_forward((bounds + scales) / 2, values)
+
+        np.testing.assert_allclose(left, bounds / 2)
+        np.testing.assert_allclose(left_logits, 0, atol=1e-12)
+        np.testing.assert_allclose(right, (bounds + scales) / 2)
+        np.testing.assert_allclose(right_logits, 0, atol=1e-12)
+
+    def test_transform_with_deterministic_lower_bound(self):
+        """Compute each draw's lower bound from its two coefficients."""
+        # Once we know `beta`, we can compute the lower bound without its prior mean `mu`.
+
+        # `IntervalTransform.forward` takes the log of the distance above the lower bound.
+        # `IntervalTransform.backward` recovers that distance with exp and adds it to the bound.
+
+        with pm.Model() as model:
+            mu = pm.Normal("mu")
+            beta = pm.Normal("beta", mu=mu, shape=2)
+            lower = pm.Deterministic("lower", pm.math.dot([1.0, 2.0], beta))
+            pm.TruncatedNormal("x", mu=mu, lower=lower)
+
+        coefficients = np.arange(12.0).reshape(2, 3, 2)
+        values = {"beta": coefficients}
+        bounds = coefficients[..., 0] + 2 * coefficients[..., 1]
+        distances = np.arange(1.0, 7.0).reshape(2, 3)
+
+        info = get_model_information(model, model.initial_point())
+        backward, forward = info["x"][2:]
+        constrained = backward(np.log(distances), values)
+        unconstrained = forward(bounds + distances, values)
+
+        np.testing.assert_allclose(constrained, bounds + distances)
+        np.testing.assert_allclose(unconstrained, np.log(distances))
+
+    def test_shifted_intercept_with_positive_prior(self):
+        """Apply the log transform to the intercept at the predictor mean."""
+        # `CustomDist` passes the size first and the offset second.
+        # The offset is the predictor mean (2) times the slope.
+
+        # `Chain.forward` adds the offset before taking the log of the positive intercept.
+        # `Chain.backward` applies exp before subtracting the offset.
+        # In the first draw, the intercept is 0.5 at the predictor mean and 0.5 - 2 = -1.5 at zero.
+
+        with pm.Model() as model:
+            slope = pm.Normal("slope")
+            shift = LocTransform(lambda size, offset, *rngs: offset)
+            pm.CustomDist(
+                "alpha",
+                2.0 * slope,
+                dist=lambda offset, size: pm.HalfNormal.dist(size=size) - offset,
+                transform=Chain([shift, log]),
+                initval=1.0,
+            )
+        slopes = np.array([[1.0, -0.5]])
+        centered = np.array([[0.5, 3.0]])
+        original = centered - 2.0 * slopes
+
+        info = get_model_information(model, model.initial_point())
+        backward, forward = info["alpha"][2:]
+        constrained = backward(np.log(centered), {"slope": slopes})
+        unconstrained = forward(original, {"slope": slopes})
+
+        np.testing.assert_allclose(constrained, original)
+        np.testing.assert_allclose(unconstrained, np.log(centered))
 
     def test_get_term_variables_missing_term(self, pymc_model):
         with pytest.raises(KeyError):
@@ -124,6 +249,56 @@ def test_batched_solve_reaches_reference_optimum():
         idata.posterior["Intercept"].values[0], [opt.x[0] for opt in reference], atol=1e-4
     )
     assert loss == pytest.approx(0.5 * np.mean([opt.fun for opt in reference]), abs=1e-6)
+
+
+def test_solve_reconstructs_nested_intervals():
+    """Reconstruct each draw in the order tau, bound, sigma."""
+    # `LogTransform.backward` recovers `tau` with exp.
+    # `IntervalTransform.backward` uses `tau` as the upper limit for `bound`.
+    # It then uses that draw's `bound` as the upper limit for `sigma`.
+
+    # Both rows satisfy 0 < sigma < bound < tau, so each fitted mean can match its observation.
+
+    with pm.Model() as model:
+        tau = pm.HalfNormal("tau")
+        bound = pm.Uniform("bound", 0, tau)
+        sigma = pm.Uniform("sigma", 0, bound)
+        pm.Normal("obs", mu=pm.math.stack([tau, bound, sigma]), sigma=1, observed=np.zeros(3))
+    initial = model.initial_point()
+    info = get_model_information(model, initial)
+    objective = BatchedObjective(model, initial)
+    guess = np.concatenate([np.ravel(value) for value in initial.values()])
+    preds = [np.array([2.0, 1.0, 0.5]), np.array([4.0, 3.0, 1.0])]
+
+    idata, _, _ = solve(objective, preds, guess, info, weights=None, tolerance=1e-6)
+
+    for name, expected in zip(("tau", "bound", "sigma"), np.array(preds).T):
+        np.testing.assert_allclose(idata.posterior[name].values, expected[None, :], atol=1e-4)
+
+
+def test_solve_reconstructs_simplex():
+    """Recover three category probabilities from two coordinates per draw."""
+    # `SimplexTransform.backward` sets the third coordinate to the negative sum of the first two.
+    # It then applies exp to all three values and divides each by their sum.
+
+    # The best fit matches the observed proportions in each draw.
+    # For example, counts of 2, 3 and 5 out of 10 give probabilities of 0.2, 0.3 and 0.5.
+
+    with pm.Model() as model:
+        weights = pm.Dirichlet("weights", a=np.ones(3))
+        pm.Categorical("obs", p=weights, observed=np.zeros(10, dtype=int))
+    initial = model.initial_point()
+    info = get_model_information(model, initial)
+    objective = BatchedObjective(model, initial)
+    counts = np.array([[2, 3, 5], [5, 1, 4]])
+    preds = [np.repeat(np.arange(3), row) for row in counts]
+
+    idata, _, _ = solve(objective, preds, np.zeros(2), info, weights=None, tolerance=1e-6)
+
+    draws = idata.posterior["weights"].values
+    assert draws.shape == (1, 2, 3)
+    np.testing.assert_allclose(draws.sum(axis=-1), 1.0)
+    np.testing.assert_allclose(draws[0], counts / 10, atol=1e-4)
 
 
 def test_get_term_variables_excludes_nested_sigma_hyperprior():
