@@ -104,7 +104,7 @@ def compute_loo(submodel, refmodel, response_name, pair_log_lik):
 
 def check_idata(idata, model, rng):
     # check compatibility between model and idata
-    if not model.response_component.term.name == list(idata.observed_data.data_vars.variables)[0]:
+    if not model.response_term.name == list(idata.observed_data.data_vars.variables)[0]:
         raise UserWarning("Incompatible model and inference data.")
 
     # check if we have the log_likelihood group
