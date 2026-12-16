@@ -380,16 +380,26 @@ class ProjectionPredictive:
         if not any("|" in term for term in self._ref_terms):
             return start
         post = self.reference_model.idata.posterior
+
+        # The shapes of arrays in _ref_var_info come from model.initial_point()
+        # and describe unconstrained values. Posterior means are still on the original scale.
+        # Keep chain and draw as singleton axes and let the forward transform
+        # change the event shape, e.g. (1, 1, K) to (1, 1, K - 1) for a simplex.
+        means = {
+            name: np.asarray(post[name].values).mean(axis=(0, 1), keepdims=True)
+            for name in self._ref_var_info
+            if name in post
+        }
         size = 0
-        for name, (shape, n_elem, _, inverse) in self._ref_var_info.items():
-            if name in post:
+        for name, (_, n_elem, _, inverse) in self._ref_var_info.items():
+            if name in means:
                 try:
-                    mean = np.asarray(post[name].values).mean(axis=(0, 1)).reshape((1, 1, *shape))
-                    value = mean if inverse is None else inverse(mean)
+                    mean = means[name]
+                    value = mean if inverse is None else inverse(mean, means)
                     value = np.ravel(value)
                     if value.size == n_elem and np.all(np.isfinite(value)):
                         start[size : size + n_elem] = value
-                except (ValueError, FloatingPointError):
+                except (ValueError, FloatingPointError, KeyError):
                     pass
             size += n_elem
         return start

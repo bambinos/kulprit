@@ -5,9 +5,12 @@ import pytest
 import numpy as np
 import pandas as pd
 import bambi as bmb
+import pymc as pm
+from arviz import from_dict
 
 from kulprit import ProjectionPredictive
 from kulprit.projector import _check_interactions
+from kulprit.projection.pymc_io import get_model_information
 from kulprit.projection.solver import solve
 from tests import KulpritTest
 
@@ -235,6 +238,38 @@ class TestProjector(KulpritTest):
         assert sigma.std() > 0
         assert "Days|Subject" in posterior
         assert abs(ppi[-1].elpd - ppi.reference_model.elpd) < 20
+
+
+def test_marginal_start_with_simplex_and_dependent_interval(ref_model):
+    """Initialize weights and theta with PyMC's simplex and interval transforms, respectively."""
+    with pm.Model() as model:
+        weights = pm.Dirichlet("weights", a=np.ones(3))
+        pm.Uniform("theta", 0, pm.math.dot(weights, [1.0, 2.0, 4.0]))
+
+    initial = model.initial_point()
+    posterior = {
+        "weights": np.array([[[0.2, 0.3, 0.5], [0.6, 0.1, 0.3]]]),
+        "theta": np.array([[0.2, 1.0]]),
+    }
+
+    projector = copy.copy(ref_model)
+    projector._ref_terms = ["1|group"]
+    projector._initial_guess = np.concatenate([np.ravel(value) for value in initial.values()])
+    projector._ref_var_info = get_model_information(model, initial)
+
+    # Copy the nested reference model too so replacing idata leaves the session fixture intact.
+    projector.reference_model = copy.copy(ref_model.reference_model)
+    projector.reference_model.idata = from_dict({"posterior": posterior})
+
+    start = projector._build_marginal_start()
+
+    # SimplexTransform.forward centers the log weights and drops the last component.
+    log_weights = np.log([0.4, 0.2, 0.4])
+    np.testing.assert_allclose(start[:2], log_weights[:2] - log_weights.mean())
+
+    # IntervalTransform.forward computes logit(theta / upper) for a lower bound of zero.
+    # The upper bound uses all three original mean weights: 0.4 * 1 + 0.2 * 2 + 0.4 * 4 = 2.4.
+    np.testing.assert_allclose(start[2], np.log(0.6 / (2.4 - 0.6)))
 
 
 def test_check_interactions_group_specific_interaction_ok():
