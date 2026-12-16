@@ -95,13 +95,11 @@ def l1_search(_project, model, ref_terms, max_terms, refmodel, early_stop):
     List: A list of submodels, each containing the terms of the submodel and its ELPD.
     """
 
-    d_component = model.distributional_components[model.family.likelihood.parent]
+    d_component = model.conditional_parameters[model.family.likelihood.parent]
     X = np.column_stack([d_component.design.common[term] for term in ref_terms])
     # XXX we need to make this more general  # pylint: disable=fixme
     mean_param_name = list(model.family.link.keys())[0]
-    eta = model.family.link[mean_param_name].link(
-        model.components[model.family.likelihood.parent].design.response.design_matrix
-    )
+    eta = model.family.link[mean_param_name].link(d_component.design.response.design_matrix)
     # compute L1 path in the latent space
     _, coef_path, *_ = lasso_path(X, eta)
     cov_order = _first_non_zero_idx(coef_path)

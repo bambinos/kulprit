@@ -81,8 +81,8 @@ class ProjectionPredictive:
 
         # get information from Bambi's reference model
         self._has_intercept = formula.formula_has_intercept(model.formula.main)
-        self._response_name = model.response_component.term.name
-        component = model.components[model.family.likelihood.parent]
+        self._response_name = model.response_term.name
+        component = model.parameters[model.family.likelihood.parent]
         self._ref_terms = [
             v.alias if v.alias is not None else k for k, v in component.common_terms.items()
         ] + [
@@ -90,7 +90,7 @@ class ProjectionPredictive:
         ]
         self._categorical_terms = sum(term.categorical for term in component.common_terms.values())
 
-        self._base_terms = _get_base_terms(self._has_intercept, model.constant_components)
+        self._base_terms = _get_base_terms(self._has_intercept, model.marginal_parameters)
 
         # get information from PyMC's reference model
         self._pymc_model = copy(model.backend.model)
@@ -571,9 +571,9 @@ class ProjectionPredictive:
 
             # remove the variables that are not in the submodel
             vars_to_drop = [
-                var for var in new_idata["posterior"].ds.data_vars if var not in vars_to_keep
+                var for var in new_idata["posterior"].dataset.data_vars if var not in vars_to_keep
             ]
-            new_idata["posterior"] = new_idata["posterior"].ds.drop_vars(vars_to_drop)
+            new_idata["posterior"] = new_idata["posterior"].dataset.drop_vars(vars_to_drop)
 
         # build SubModel object and return
         sub_model = SubModel(
