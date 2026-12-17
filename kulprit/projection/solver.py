@@ -237,7 +237,7 @@ def stack_rows(objective, preds):
     )
 
 
-def _solve_batched(objective, preds, initial_guess, active_idx, tolerance, scale=1.0):
+def _solve_batched(objective, preds, initial_guess, active_idx, tolerance, scale=1.0, seeds=None):
     """Project every draw with batched BFGS, seeded by draw 0.
 
     Each draw starts from the solution of draw 0 or from ``initial_guess``, whichever is
@@ -257,6 +257,9 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance, scale
         The tolerance for the optimization procedure.
     scale : array_like, optional
         Typical size of every parameter; the optimization is over ``params / scale``.
+    seeds : dict, optional
+        Solutions of earlier calls by ``active_idx`` and number of draws: the seed is used
+        instead of solving draw 0, and each draw starts from its earlier solution. Updated.
 
     Returns
     -------
@@ -273,19 +276,24 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance, scale
     chunk = max(1, MAX_ELEMENTS // max(row_size, 1))
     decrement_tol = 1e-4 * tolerance
 
-    start, hess_inv = _seed_draw(
-        objective,
-        initial_guess,
-        tuple(row[:1] for row in rows),
-        active_idx,
-        gtol=1e-6 * tolerance,
-    )
+    key = (tuple(active_idx), num_draws)
+    if seeds is not None and key in seeds:
+        start, hess_inv, earlier = seeds[key]
+    else:
+        start, hess_inv = _seed_draw(
+            objective,
+            initial_guess,
+            tuple(row[:1] for row in rows),
+            active_idx,
+            gtol=1e-6 * tolerance,
+        )
+        earlier = np.tile(start, (num_draws, 1))
     params = np.empty((num_draws, start.size))
     values = np.empty(num_draws)
     for begin in range(0, num_draws, chunk):
         end = min(begin + chunk, num_draws)
         sub_rows = tuple(row[begin:end] for row in rows)
-        starts = np.tile(start, (end - begin, 1))
+        starts = earlier[begin:end].copy()
         guesses = np.tile(initial_guess, (end - begin, 1))
         worse = _evaluate(objective, starts, sub_rows)[0] > (
             _evaluate(objective, guesses, sub_rows)[0]
@@ -312,6 +320,8 @@ def _solve_batched(objective, preds, initial_guess, active_idx, tolerance, scale
             hess_inv,
             decrement_tol,
         )
+    if seeds is not None:
+        seeds[key] = start, hess_inv, params.copy()
     n_failed = int((~np.isfinite(values)).sum())
     if n_failed:
         warnings.warn(
@@ -331,6 +341,7 @@ def solve(
     tolerance,
     active_idx=None,
     scale=1.0,
+    seeds=None,
 ):
     """Project the reference posterior predictive draws onto a submodel.
 
@@ -360,6 +371,8 @@ def solve(
     scale : array_like, optional
         Typical size of every parameter, with shape ``(d,)``. Without it, predictors with very
         different units can stop the optimization far from the optimum.
+    seeds : dict, optional
+        Seed solutions by ``active_idx``, to skip solving draw 0 of a repeated projection.
 
     Returns
     -------
@@ -382,7 +395,7 @@ def solve(
         )
 
     posterior_array, objectives = _solve_batched(
-        objective, preds, initial_guess, active_idx, tolerance, scale
+        objective, preds, initial_guess, active_idx, tolerance, scale, seeds
     )
     # drop the draws whose projection failed (``_solve_batched`` warns about them)
     keep = np.isfinite(objectives)

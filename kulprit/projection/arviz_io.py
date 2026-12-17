@@ -32,6 +32,10 @@ def get_pps(idata, response_name, num_samples, num_clusters, rng):
     pair_log_lik : array_like
         For each pair, the sum of the reference log-likelihoods of the draws of its two
         samples, with shape ``(num_samples, *observations)``.
+    clusters : tuple of array_like
+        The samples the search draws from, their reference log-likelihoods and their cluster
+        labels (each sample is its own cluster without clustering). Used by the validated
+        search.
     """
     if num_clusters is not None:
         if num_clusters <= 0:
@@ -64,10 +68,12 @@ def get_pps(idata, response_name, num_samples, num_clusters, rng):
     if num_clusters is None:
         ppc = pps[:num_samples]
         weights = 1
+        clusters = (ppc, log_lik[:num_samples], np.arange(num_samples))
     else:
-        ppc, weights = _get_clusters(pps, num_clusters)
+        ppc, weights, labels = _get_clusters(pps, num_clusters)
+        clusters = (pps, log_lik, labels)
 
-    return pps_tuple, ppc, weights, pair_log_lik
+    return pps_tuple, ppc, weights, pair_log_lik, clusters
 
 
 def compute_loo(submodel, refmodel, response_name, pair_log_lik):
@@ -143,4 +149,4 @@ def _get_clusters(pps, num_clusters):
 
     weights /= weights.sum()
 
-    return representatives, weights
+    return representatives, weights, labels

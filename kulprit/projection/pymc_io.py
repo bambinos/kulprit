@@ -33,16 +33,22 @@ class BatchedObjective:
         The (switched) reference model.
     initial_point : dict
         The model's initial point.
+    obs_weights : SharedVariable, optional
+        Weight of the log-likelihood of each observation; unweighted if ``None``.
     """
 
-    def __init__(self, model, initial_point):
+    def __init__(self, model, initial_point, obs_weights=None):
         obs_rvs = model.observed_RVs[0]
         new_y_value = obs_rvs.type()
         original_value = model.rvs_to_values.get(obs_rvs)
         model.rvs_to_values[obs_rvs] = new_y_value
         try:
+            if obs_weights is None:
+                data_logp = model.datalogp
+            else:
+                data_logp = pt.sum(obs_weights * model.logp(vars=[obs_rvs], sum=False)[0])
             [logp], raveled_inp = join_nonshared_inputs(
-                point=initial_point, outputs=[model.datalogp], inputs=model.value_vars
+                point=initial_point, outputs=[data_logp], inputs=model.value_vars
             )
         finally:
             if original_value is None:

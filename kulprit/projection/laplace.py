@@ -73,8 +73,10 @@ def _linear_predictor(obs_rv, inner_rvs):
     return closest[0]
 
 
-def _group_effects_cost_graph(model, initial_point, term_partition, switches):
+def _group_effects_cost_graph(model, initial_point, term_partition, switches, obs_weights=None):
     """Projection cost with an input ``e`` added to the group part of the linear predictor.
+
+    ``obs_weights`` weights the log-likelihood of each observation.
 
     Returns
     -------
@@ -94,7 +96,10 @@ def _group_effects_cost_graph(model, initial_point, term_partition, switches):
 
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Intervention expression references")
-        obs_logp = pm_logp(obs_rv, y_value).sum()
+        obs_logp = pm_logp(obs_rv, y_value)
+        if obs_weights is not None:
+            obs_logp = obs_weights * obs_logp
+        obs_logp = obs_logp.sum()
         obs_logp = graph_replace(obs_logp, {eta: eta + e_value}, strict=False)
         prior_lp = None
         for term_name, (coefficient_names, _) in term_partition.items():
@@ -129,11 +134,13 @@ class GroupEffectsObjective:
         Term names to their shared switch variables.
     flat_keys : array_like
         Variable name of every entry of the raveled parameter vector.
+    obs_weights : SharedVariable, optional
+        Weight of the log-likelihood of each observation; unweighted if ``None``.
     """
 
-    def __init__(self, model, initial_point, term_partition, switches, flat_keys):
+    def __init__(self, model, initial_point, term_partition, switches, flat_keys, obs_weights=None):
         cost, x, y_value, prior_weight, e_value, eta, prior_lp = _group_effects_cost_graph(
-            model, initial_point, term_partition, switches
+            model, initial_point, term_partition, switches, obs_weights
         )
         flat_keys = np.asarray(flat_keys)
         names = sorted(

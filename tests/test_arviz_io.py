@@ -28,7 +28,7 @@ def fixture_rare_category():
 def test_pair_log_lik(rare_category):
     """Each pair gets the summed log-likelihood of the draws of its two samples."""
     _, idata = rare_category
-    pps, _, _, pair_log_lik = get_pps(idata, "y", 50, None, np.random.default_rng(3))
+    pps, _, _, pair_log_lik, _ = get_pps(idata, "y", 50, None, np.random.default_rng(3))
     num_obs = idata.observed_data["y"].size
     draws = idata.posterior_predictive["y"].values.reshape(-1, num_obs)
     log_lik = idata.log_likelihood["y"].values.reshape(-1, num_obs)

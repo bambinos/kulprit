@@ -7,6 +7,7 @@ from copy import copy
 
 import numpy as np
 from pandas import DataFrame
+from pytensor import shared
 
 from arviz_stats import loo
 from bambi import formula
@@ -33,7 +34,17 @@ from kulprit.projection.search_strategies import (
     _missing_fixed_effect_for_group_term,
     _get_fixed_part,
 )
-from kulprit.projection.solver import solve, stack_rows
+from kulprit.projection.solver import _solve_batched, solve, stack_rows
+from kulprit.projection.validation import (
+    cluster_targets,
+    difference_estimate,
+    draw_weights,
+    fold_path,
+    fold_weights,
+    loo_log_weights,
+    obs_elpd,
+    subsampled_se,
+)
 from kulprit.projection.laplace import LaplaceObjective, GroupEffectsObjective
 
 
@@ -63,6 +74,13 @@ class ProjectionPredictive:
         self._pair_log_lik = None
         self._ppc = None
         self._weights = None
+        self._clusters = None
+        self._search_method = None
+        self._require_lower_terms = None
+        self._fast_elpd_i = None
+        self._fold_paths = None
+        self._loo_folds = None
+        self._seeds = None
         self._list_of_submodels = []
 
         # set random number generator
@@ -70,6 +88,11 @@ class ProjectionPredictive:
             self._rng = np.random.default_rng()
         else:
             self._rng = np.random.default_rng(rng)
+        # seed of the validated search, so that repeated calls give the same result
+        if isinstance(rng, (int, np.integer)):
+            self._seed = int(rng)
+        else:
+            self._seed = np.random.SeedSequence().entropy
 
         # check we have the model fitted
         if not model.built:
@@ -116,8 +139,14 @@ class ProjectionPredictive:
             [key for key, info in self._ref_var_info.items() for _ in range(info[1])]
         )
 
-        # the projection objective, vectorized over draws
-        self._neg_log_likelihood = BatchedObjective(self._pymc_model_sw, initial_point)
+        # the projection objective, vectorized over draws; the observation weights are
+        # changed only by the validated search
+        obs_rv = self._pymc_model_sw.observed_RVs[0]
+        num_obs = np.shape(self._pymc_model_sw.rvs_to_values[obs_rv].eval())[0]
+        self._obs_weights = shared(np.ones(num_obs), name="obs_weights")
+        self._neg_log_likelihood = BatchedObjective(
+            self._pymc_model_sw, initial_point, self._obs_weights
+        )
         self._pointwise_log_likelihood = ComputeLogLikelihood(self._pymc_model_sw, self._switches)
         self._group_effects_objective = None
         self._laplace_cache = {}
@@ -221,7 +250,7 @@ class ProjectionPredictive:
         self.num_clusters = num_clusters
         self.early_stop = early_stop
         self.tolerance = tolerance
-        self._pps, self._ppc, self._weights, pair_log_lik = get_pps(
+        self._pps, self._ppc, self._weights, pair_log_lik, self._clusters = get_pps(
             self.reference_model.idata,
             self._response_name,
             self.num_samples,
@@ -229,6 +258,11 @@ class ProjectionPredictive:
             self._rng,
         )
         self._pair_log_lik = pair_log_lik
+        self._search_method = "user" if user_terms is not None else method
+        self._require_lower_terms = require_lower_terms
+        self._fast_elpd_i = None
+        self._fold_paths = None
+        self._loo_folds = None
 
         if self._scale is None:
             self._scale = self._parameter_scale()
@@ -300,6 +334,99 @@ class ProjectionPredictive:
                     self.early_stop,
                 )
 
+    def validate(self, nloo=None, alpha=10, random_seed=None):
+        """Estimate the ELPD of the submodels with the search included in the PSIS-LOO-CV.
+
+        As projpred's ``cv_varsel``: in each fold the forward search is repeated without
+        the left-out observation, and the submodels of the fold's path are projected without
+        it and evaluated on it. The search of a fold also weights the other observations by
+        ``n`` times a Dirichlet(alpha) draw and the reference draws by the PSIS-LOO weights,
+        moved to first order toward these observation weights; each cluster is represented
+        by its member closest to the weighted mean of the members. The ELPD of the submodels
+        of ``project`` is replaced by this estimate, size by size.
+
+        Parameters
+        ----------
+        nloo : int, optional
+            Number of folds, with left-out observations sampled without replacement. The
+            other observations get the fast estimate plus the mean difference of the folds,
+            and the standard errors include the uncertainty of this subsampling. Few folds can
+            miss the few observations with large differences, which underestimates both, so
+            use at least 50 to 100. Defaults to all observations.
+        alpha : float
+            Concentration of the Dirichlet weights; ``np.inf`` turns them off. Defaults to 10.
+        random_seed : int, optional
+            Seed of the fold sampling and of the weights; each fold has its own stream, so its
+            weights do not depend on the other folds. Defaults to the seed of ``rng``.
+        """
+        if self._search_method != "forward":
+            raise ValueError("Please run a forward search with `project` first.")
+
+        samples, log_lik, labels = self._clusters
+        log_weights = loo_log_weights(log_lik)
+        num_obs = log_lik.shape[1]
+        seed = self._seed if random_seed is None else random_seed
+        if nloo is None or nloo >= num_obs:
+            folds = np.arange(num_obs)
+        else:
+            folds = np.sort(np.random.default_rng(seed).choice(num_obs, nloo, replace=False))
+        if self._fast_elpd_i is None:
+            self._fast_elpd_i = np.array([np.ravel(sub.elpd_i) for sub in self])
+        max_terms = len(self._list_of_submodels[-1].term_names)
+
+        search_samples = self._ppc, self._weights
+        fold_elpd_i = np.empty((len(self), folds.size))
+        self._fold_paths = {}
+        # the folds project onto the same submodels many times: reuse the seed solutions
+        self._seeds = {}
+        try:
+            for col, obs in enumerate(folds):
+                fold_rng = np.random.default_rng([seed, int(obs)])
+                obs_weights = fold_weights(num_obs, obs, alpha, fold_rng)
+                weights = draw_weights(log_lik, log_weights[:, obs], obs_weights)
+                self._ppc, self._weights = cluster_targets(samples, labels, weights)
+                self._obs_weights.set_value(obs_weights)
+                path = fold_path(
+                    self._project, self._ref_terms, max_terms, self._require_lower_terms
+                )
+                self._ppc, self._weights = search_samples
+                obs_weights = np.ones(num_obs)
+                obs_weights[obs] = 0.0
+                self._obs_weights.set_value(obs_weights)
+                for size, term_names in enumerate(path):
+                    fold_elpd_i[size, col] = self._project(term_names, clusters=False, obs=obs)
+                self._fold_paths[int(obs)] = path
+        finally:
+            self._seeds = None
+            self._ppc, self._weights = search_samples
+            self._obs_weights.set_value(np.ones(num_obs))
+
+        elpd_i = difference_estimate(self._fast_elpd_i, fold_elpd_i, folds)
+        self._loo_folds = folds if folds.size < num_obs else None
+        for size, (submodel, values) in enumerate(zip(self, elpd_i)):
+            submodel.elpd_i = submodel.elpd_i.copy(data=values.reshape(submodel.elpd_i.shape))
+            submodel.elpd = values.sum()
+            if self._loo_folds is None:
+                submodel.elpd_se = np.sqrt(num_obs * np.var(values)).item()
+            else:
+                submodel.elpd_se = subsampled_se(self._fast_elpd_i[size], values[folds], folds)
+            submodel.elpd_dse = self._dse(size, "reference")
+
+    def _dse(self, index, relative_to):
+        """Standard error of the ELPD difference of a submodel to the reference model or to
+        the full submodel; after a subsampled ``validate``, from the difference estimator."""
+        if relative_to == "reference":
+            base_i = np.ravel(self.reference_model.elpd_i)
+            base_fast_i = base_i
+        else:
+            base_i = np.ravel(self[-1].elpd_i)
+            base_fast_i = None if self._fast_elpd_i is None else self._fast_elpd_i[-1]
+        diff = np.ravel(self[index].elpd_i) - base_i
+        if self._loo_folds is None:
+            return np.sqrt(diff.size * np.var(diff)).item()
+        fast = self._fast_elpd_i[index] - base_fast_i
+        return subsampled_se(fast, diff[self._loo_folds], self._loo_folds)
+
     def select(self, criterion="mean", relative_to="reference"):
         """Select the smallest submodel
 
@@ -331,22 +458,15 @@ class ProjectionPredictive:
 
         if relative_to == "reference":
             base_elpd = self.reference_model.elpd
-            base_elpd_i = self.reference_model.elpd_i
         else:
             base_elpd = self._list_of_submodels[-1].elpd
-            base_elpd_i = self._list_of_submodels[-1].elpd_i
 
-        n_obs = len(base_elpd_i)
-        for submodel in self._list_of_submodels:
+        for index, submodel in enumerate(self._list_of_submodels):
             if criterion == "mean":
                 if (base_elpd - submodel.elpd) < 4:
                     return submodel
             else:
-                if relative_to == "reference":
-                    dse = submodel.elpd_dse
-                else:
-                    dse = np.sqrt(n_obs * np.var(submodel.elpd_i - base_elpd_i)).item()
-                if submodel.elpd + dse >= base_elpd:
+                if submodel.elpd + self._dse(index, relative_to) >= base_elpd:
                     return submodel
 
         msg = ""
@@ -468,10 +588,12 @@ class ProjectionPredictive:
                 self._term_partition,
                 self._switches,
                 self._flat_keys,
+                self._obs_weights,
             )
         return self._group_effects_objective
 
-    def _project(self, term_names, clusters=True):
+    def _project(self, term_names, clusters=True, obs=None):
+        """Project onto a submodel; with ``obs``, return only the ELPD of that observation."""
         turn_off_terms(self._switches, self._ref_terms, term_names)
 
         if clusters:
@@ -525,6 +647,19 @@ class ProjectionPredictive:
             # group effects are profiled out with a Laplace correction (cached per inner set)
             objective = self._laplace(inner_idx, initial_guess, samples)
 
+        if obs is not None:
+            params, values = _solve_batched(
+                objective,
+                samples,
+                initial_guess,
+                active_idx,
+                self.tolerance,
+                self._scale,
+                self._seeds,
+            )
+            kept = np.isfinite(values)
+            return self._obs_elpd(params[kept], obs, kept)
+
         new_idata, loss, kept = solve(
             objective,
             samples,
@@ -534,6 +669,7 @@ class ProjectionPredictive:
             self.tolerance,
             active_idx=active_idx,
             scale=self._scale,
+            seeds=self._seeds,
         )
 
         # Add observed data and log-likelihood to the projected InferenceData object
@@ -604,6 +740,23 @@ class ProjectionPredictive:
             )
         return sub_model
 
+    def _obs_elpd(self, params, obs, kept):
+        """PSIS-LOO ELPD of observation ``obs`` for projected parameters, one row per draw.
+
+        Its log-likelihood is the objective at the observed data with the weight of ``obs``
+        set to one and the others to zero.
+        """
+        obs_weights = self._obs_weights.get_value()
+        one_hot = np.zeros_like(obs_weights)
+        one_hot[obs] = 1.0
+        rows = (np.broadcast_to(self._observed_array, (len(params), *self._observed_array.shape)),)
+        self._obs_weights.set_value(one_hot)
+        try:
+            neg_log_lik, _ = self._neg_log_likelihood.value_grad(params, rows)
+        finally:
+            self._obs_weights.set_value(obs_weights)
+        return obs_elpd(-neg_log_lik, self._pair_log_lik[kept, obs])
+
     def compare(self, stats="elpd", min_model_size=0, relative_to="reference", round_to=None):
         """Return a DataFrame with the performance stats of the reference and submodels.
 
@@ -648,13 +801,10 @@ class ProjectionPredictive:
         if relative_to == "reference":
             base_elpd = self.reference_model.elpd
             base_elpd_se = self.reference_model.elpd_se
-            base_elpd_i = self.reference_model.elpd_i
         else:
             base_elpd = self._list_of_submodels[-1].elpd
             base_elpd_se = self._list_of_submodels[-1].elpd_se
-            base_elpd_i = self._list_of_submodels[-1].elpd_i
 
-        n_obs = len(base_elpd_i)
         label_terms = []
         performance_info = {stats: [], "se": [], f"{stats}_diff": [], "dse": []}
         for k, submodel in enumerate(self._list_of_submodels):
@@ -662,8 +812,7 @@ class ProjectionPredictive:
                 performance_info[stats].append(submodel.elpd)
                 performance_info[f"{stats}_diff"].append(submodel.elpd - base_elpd)
                 performance_info["se"].append(submodel.elpd_se)
-                dse = np.sqrt(n_obs * np.var(submodel.elpd_i - base_elpd_i)).item()
-                performance_info["dse"].append(dse)
+                performance_info["dse"].append(self._dse(k, relative_to))
 
                 if submodel.term_names:
                     label_terms.append(submodel.term_names[-1])
